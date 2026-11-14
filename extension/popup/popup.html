@@ -9,36 +9,37 @@
 </head>
 <body>
   <header class="head">
-    <img src="../icons/icon-48.png" alt="" width="28" height="28">
+    <img src="../icons/icon-96.png" alt="" width="32" height="32">
     <div class="head-text">
       <b data-i18n="extName">AirPlay Any Video</b>
-      <div id="hook" class="muted small"></div>
+      <div class="hook"><i id="hook-dot" class="dot"></i><span id="hook"></span></div>
     </div>
-    <button id="rescan" class="icon-btn" type="button" title="Rescan" aria-label="Rescan">
-      <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+    <button id="rescan" class="icon-btn" type="button">
+      <svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.5 15a9 9 0 1 1-2.1-9.4L23 10"/></svg>
     </button>
   </header>
 
   <div id="ios-hint" class="hint" hidden data-i18n="popupIosHint"></div>
 
-  <section>
-    <h2 data-i18n="popupVideos">Videos</h2>
-    <div id="videos"></div>
-  </section>
+  <main id="videos"></main>
 
-  <section>
-    <h2 data-i18n="popupStreams">Streams</h2>
+  <details id="streams-box" hidden>
+    <summary><span id="streams-title"></span></summary>
     <div id="streams"></div>
-  </section>
+  </details>
 
-  <section class="settings">
-    <label><input type="checkbox" id="s-showBadges"> <span data-i18n="popupShowBadges"></span></label>
-    <label><input type="checkbox" id="s-autoUnblock"> <span data-i18n="popupAutoUnblock"></span></label>
-    <label><input type="checkbox" id="s-pauseOriginal"> <span data-i18n="popupPauseOriginal"></span></label>
-    <label><input type="checkbox" id="s-deepCapture"> <span id="deep-label">Deep stream capture (fetch/XHR hook)</span></label>
-  </section>
+  <details id="settings-box">
+    <summary><span data-i18n="popupSettings">Settings</span></summary>
+    <div class="settings">
+      <label class="switch-row"><span><b data-i18n="popupShowBadges"></b></span><input type="checkbox" id="s-showBadges"><i></i></label>
+      <label class="switch-row"><span><b data-i18n="popupPauseOriginal"></b></span><input type="checkbox" id="s-pauseOriginal"><i></i></label>
+      <label class="switch-row"><span><b data-i18n="popupFixedQuality"></b><small data-i18n="popupFixedQualityHint"></small></span><input type="checkbox" id="s-fixedQuality"><i></i></label>
+      <label class="switch-row"><span><b data-i18n="popupAutoUnblock"></b></span><input type="checkbox" id="s-autoUnblock"><i></i></label>
+      <label class="switch-row"><span><b data-i18n="popupDeepCapture"></b><small data-i18n="popupDeepCaptureHint"></small></span><input type="checkbox" id="s-deepCapture"><i></i></label>
+    </div>
+  </details>
 
-  <footer class="muted small">
+  <footer>
     <span id="version"></span> · <a href="https://github.com/nikitaspiridonov01-dev/player#readme" target="_blank" rel="noopener">README</a>
   </footer>
 

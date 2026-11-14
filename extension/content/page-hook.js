@@ -2,9 +2,9 @@
  * AirPlay Any Video — page-world hook (runs in the page's own JavaScript world, "MAIN").
  *
  * Registered by background.js via scripting.registerContentScripts({ world: "MAIN" }) (Safari 16.4+).
- * It never modifies responses; it only observes URLs/content-types of fetch()/XHR responses so the
- * content script can learn which HLS/MP4 stream backs an MSE (blob:) player, and reads playlist
- * bodies to tell master playlists from media playlists.
+ * It never modifies requests or responses; it only observes URLs/content-types of fetch()/XHR
+ * responses so the content script can learn which HLS/MP4 stream backs an MSE (blob:) player, and reads
+ * playlist bodies (from a clone) to tell master playlists from media playlists.
  *
  * Everything is wrapped in try/catch: a failure here must never break the page.
  */
@@ -54,71 +54,71 @@
     }
   }
 
+  // The hooks are transparent Proxies: `this`, arguments, return values and thrown errors pass through
+  // untouched, and Function.prototype.toString still reports native code, so players that verify their
+  // network primitives behave exactly as without the extension.
+  function wrap(target, after) {
+    return new Proxy(target, {
+      apply: function (fn, thisArg, args) {
+        var result = Reflect.apply(fn, thisArg, args);
+        try { after(thisArg, args, result); } catch (e) {}
+        return result;
+      },
+    });
+  }
+
   // ---- fetch() ----
   try {
-    var origFetch = window.fetch;
-    if (typeof origFetch === 'function') {
-      var hookedFetch = function fetch(input, init) {
-        var p = origFetch.apply(this, arguments);
-        try {
-          var url = typeof input === 'string' ? input : (input && typeof input === 'object' && 'url' in input ? input.url : String(input));
-          if (p && typeof p.then === 'function') {
-            p.then(function (res) { try { inspectResponse(url, res); } catch (e) {} }, function () {});
-          }
-        } catch (e) {}
-        return p;
-      };
-      try { hookedFetch.toString = function () { return origFetch.toString(); }; } catch (e) {}
-      window.fetch = hookedFetch;
+    if (typeof window.fetch === 'function') {
+      window.fetch = wrap(window.fetch, function (thisArg, args, promise) {
+        var input = args[0];
+        var url = typeof input === 'string' ? input : (input && typeof input === 'object' && 'url' in input ? input.url : String(input));
+        if (promise && typeof promise.then === 'function') {
+          promise.then(function (res) { try { inspectResponse(url, res); } catch (e) {} }, function () {});
+        }
+      });
     }
   } catch (e) {}
 
   // ---- XMLHttpRequest ----
   try {
-    var XO = XMLHttpRequest.prototype.open;
-    var XS = XMLHttpRequest.prototype.send;
-    XMLHttpRequest.prototype.open = function (method, url) {
-      try { this.__apaUrl = absolutize(url); } catch (e) {}
-      return XO.apply(this, arguments);
-    };
-    XMLHttpRequest.prototype.send = function () {
-      var xhr = this;
-      try {
-        xhr.addEventListener('load', function () {
-          try {
-            var ct = xhr.getResponseHeader('content-type') || '';
-            var abs = absolutize(xhr.responseURL || xhr.__apaUrl);
-            if (!abs || !/^https?:/.test(abs)) return;
-            if (MANIFEST_RE.test(abs) || isManifestCT(ct)) {
-              var body = null;
-              if (xhr.responseType === '' || xhr.responseType === 'text') body = xhr.responseText;
-              else if (xhr.responseType === 'arraybuffer' && xhr.response && typeof TextDecoder !== 'undefined') {
-                body = new TextDecoder().decode(new Uint8Array(xhr.response, 0, Math.min(xhr.response.byteLength, MAX_BODY)));
-              }
-              report(abs, ct, body ? body.slice(0, MAX_BODY) : null);
-            } else if (MEDIA_RE.test(abs) || isMediaCT(ct)) {
-              report(abs, ct);
+    var xhrUrls = new WeakMap();
+    var xhrSeen = new WeakSet();
+    XMLHttpRequest.prototype.open = wrap(XMLHttpRequest.prototype.open, function (xhr, args) {
+      xhrUrls.set(xhr, absolutize(args[1]));
+    });
+    XMLHttpRequest.prototype.send = wrap(XMLHttpRequest.prototype.send, function (xhr) {
+      if (xhrSeen.has(xhr)) return;
+      xhrSeen.add(xhr);
+      xhr.addEventListener('load', function () {
+        try {
+          var ct = xhr.getResponseHeader('content-type') || '';
+          var abs = absolutize(xhr.responseURL || xhrUrls.get(xhr));
+          if (!abs || !/^https?:/.test(abs)) return;
+          if (MANIFEST_RE.test(abs) || isManifestCT(ct)) {
+            var body = null;
+            if (xhr.responseType === '' || xhr.responseType === 'text') body = xhr.responseText;
+            else if (xhr.responseType === 'arraybuffer' && xhr.response && typeof TextDecoder !== 'undefined') {
+              body = new TextDecoder().decode(new Uint8Array(xhr.response, 0, Math.min(xhr.response.byteLength, MAX_BODY)));
             }
-          } catch (e) {}
-        });
-      } catch (e) {}
-      return XS.apply(this, arguments);
-    };
+            report(abs, ct, body ? body.slice(0, MAX_BODY) : null);
+          } else if (MEDIA_RE.test(abs) || isMediaCT(ct)) {
+            report(abs, ct);
+          }
+        } catch (e) {}
+      });
+    });
   } catch (e) {}
 
   // ---- blob: URLs that are MediaSource / ManagedMediaSource (so we know a blob is MSE, not a file) ----
   try {
-    var origCreate = URL.createObjectURL;
-    if (typeof origCreate === 'function') {
-      URL.createObjectURL = function (obj) {
-        var u = origCreate.apply(this, arguments);
-        try {
-          var MS = window.MediaSource, MMS = window.ManagedMediaSource;
-          var isMMS = !!(MMS && obj instanceof MMS);
-          if (isMMS || (MS && obj instanceof MS)) post({ type: 'mse', blobUrl: u, managed: isMMS });
-        } catch (e) {}
-        return u;
-      };
+    if (typeof URL.createObjectURL === 'function') {
+      URL.createObjectURL = wrap(URL.createObjectURL, function (thisArg, args, blobUrl) {
+        var obj = args[0];
+        var MS = window.MediaSource, MMS = window.ManagedMediaSource;
+        var isMMS = !!(MMS && obj instanceof MMS);
+        if (isMMS || (MS && obj instanceof MS)) post({ type: 'mse', blobUrl: blobUrl, managed: isMMS });
+      });
     }
   } catch (e) {}
 

@@ -3,7 +3,8 @@
  *
  *  - registers the MAIN-world page hook (scripting.registerContentScripts, Safari 16.4+),
  *  - keeps the latest report from every frame of every tab (for the popup + toolbar badge),
- *  - probes HLS playlists on behalf of content scripts (host permissions bypass CORS here),
+ *  - reads an HLS playlist for a content script when the user opens the panel (never on its own:
+ *    an extra request for a playlist the page is streaming can upset session-bound CDNs),
  *  - relays popup commands to the frame that owns a video.
  */
 importScripts('common/streams.js');
@@ -11,7 +12,7 @@ importScripts('common/streams.js');
 const B = globalThis.browser || globalThis.chrome;
 const S = globalThis.AirPlayAny;
 const HOOK_ID = 'airplay-any-page-hook';
-const DEFAULT_SETTINGS = { showBadges: true, autoUnblock: true, pauseOriginal: true, deepCapture: true };
+const DEFAULT_SETTINGS = { showBadges: true, autoUnblock: true, pauseOriginal: true, deepCapture: true, fixedQuality: false };
 
 /** @type {Map<number, {frames: Map<number, any>, updatedAt: number}>} */
 const tabState = new Map();
@@ -132,7 +133,7 @@ async function probe(url) {
   const timer = setTimeout(() => ctrl.abort(), 8000);
   let res;
   try {
-    const r = await fetch(url, { signal: ctrl.signal, credentials: 'include', redirect: 'follow' });
+    const r = await fetch(url, { signal: ctrl.signal, credentials: 'omit', redirect: 'follow', cache: 'force-cache' });
     const contentType = r.headers.get('content-type') || '';
     let body = null;
     if (r.ok && S.isTextManifest(r.url || url, contentType)) {

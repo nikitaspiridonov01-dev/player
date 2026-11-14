@@ -68,3 +68,57 @@ test('looksLikeMedia pre-filter and helpers', () => {
   assert.equal(S.isTextManifest('https://c/v', 'application/dash+xml'), true);
   assert.equal(S.isTextManifest('https://c/v.mp4'), false);
 });
+
+test('master playlist variants: absolute URLs, one option per resolution, best first', () => {
+  const body = [
+    '#EXTM3U',
+    '#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360,CODECS="avc1.4d401e,mp4a.40.2"',
+    '',
+    '360/index.m3u8?t=1',
+    '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080',
+    '/abs/1080.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080',
+    'https://other.cdn/1080b.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS="mp4a.40.2"',
+    'audio-only.m3u8',
+    '#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=90000,RESOLUTION=1920x1080,URI="iframes.m3u8"',
+  ].join('\n');
+  const c = S.classify('https://cdn.x/a/b/hls.m3u8?sig=9', { body });
+  assert.equal(c.kind, S.KIND.HLS_MASTER);
+  assert.equal(c.detail.separateAudio, false);
+  assert.deepEqual(S.qualityOptions(c).map((o) => [o.label, o.url]), [
+    ['1080p', 'https://cdn.x/abs/1080.m3u8'],
+    ['360p', 'https://cdn.x/a/b/360/index.m3u8?t=1'],
+  ]);
+});
+
+test('no fixed quality when audio is a separate rendition, or for non-master playlists', () => {
+  const demuxed = S.classify('https://cdn.x/hls.m3u8', { body: [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="ru",DEFAULT=YES,URI="audio/ru.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,AUDIO="aud"',
+    'video/1080.m3u8',
+  ].join('\n') });
+  assert.equal(demuxed.detail.separateAudio, true);
+  assert.deepEqual(S.qualityOptions(demuxed), []);
+  // an audio group without its own URI is muxed into the variants: fixed quality is safe
+  const muxed = S.classify('https://cdn.x/hls.m3u8', { body: [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="ru",DEFAULT=YES',
+    '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,AUDIO="aud"',
+    'video/1080.m3u8',
+  ].join('\n') });
+  assert.equal(S.qualityOptions(muxed).length, 1);
+  assert.deepEqual(S.qualityOptions(S.classify('https://cdn.x/v.m3u8', { body: '#EXTM3U\n#EXTINF:6,\ns.ts\n' })), []);
+  assert.deepEqual(S.qualityOptions(S.classify('https://cdn.x/master.m3u8')), [], 'unparsed master');
+  assert.deepEqual(S.qualityOptions(null), []);
+});
+
+test('short labels and host helper', () => {
+  assert.equal(S.kindShortKey(S.KIND.HLS_MASTER), 'kindShortHlsMaster');
+  assert.equal(S.kindShortKey('nonsense'), 'kindShortUnknown');
+  assert.equal(S.heightLabel(2160), '4K');
+  assert.equal(S.heightLabel(720), '720p');
+  assert.equal(S.hostOf('https://cdn.example.com:8443/a/b.m3u8'), 'cdn.example.com:8443');
+  assert.equal(S.hostOf('nope'), '');
+});

@@ -23,4 +23,22 @@ const refs = [
   ...(manifest.web_accessible_resources || []).flatMap((w) => w.resources || []),
 ].filter(Boolean);
 for (const r of refs) if (!existsSync(path.join(EXT, r))) throw new Error('manifest references missing file: ' + r);
-console.log('check: ok (' + js.length + ' scripts, ' + refs.length + ' manifest references)');
+// every UI string referenced from code must exist in both locales, and every locale key must be used
+const locales = Object.fromEntries(['en', 'ru'].map((l) => [l, JSON.parse(readFileSync(path.join(EXT, '_locales', l, 'messages.json'), 'utf8'))]));
+const required = new Set(); // keys passed straight to t('…') or data-i18n
+const mentioned = new Set(); // any quoted identifier in the sources (covers keys chosen by expressions)
+for (const f of ['content/content.js', 'popup/popup.js', 'common/streams.js']) {
+  const src = readFileSync(path.join(EXT, f), 'utf8');
+  for (const m of src.matchAll(/\bt\('([A-Za-z0-9]+)'/g)) required.add(m[1]);
+  for (const m of src.matchAll(/'([a-z][A-Za-z0-9]+)'/g)) mentioned.add(m[1]);
+}
+for (const m of readFileSync(path.join(EXT, 'popup/popup.html'), 'utf8').matchAll(/data-i18n="([A-Za-z0-9]+)"/g)) { required.add(m[1]); mentioned.add(m[1]); }
+for (const [name, msgs] of Object.entries(locales)) {
+  const missing = [...required].filter((key) => !msgs[key]);
+  if (missing.length) throw new Error('locale ' + name + ' misses: ' + missing.join(', '));
+}
+const unused = Object.keys(locales.en).filter((key) => !mentioned.has(key) && !key.startsWith('ext'));
+if (unused.length) throw new Error('unused locale keys: ' + unused.join(', '));
+if (Object.keys(locales.en).sort().join() !== Object.keys(locales.ru).sort().join()) throw new Error('en and ru locales have different keys');
+const used = required;
+console.log('check: ok (' + used.size + ' UI strings, ' + js.length + ' scripts, ' + refs.length + ' manifest references)');

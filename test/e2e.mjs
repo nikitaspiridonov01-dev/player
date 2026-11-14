@@ -1,9 +1,11 @@
 /*
  * End-to-end check of the extension in Chromium (Playwright).
- * Chromium has no AirPlay API; the content script still has to detect videos, capture streams,
- * unblock players, draw badges, build the panel, start the proxy player and *attempt* the picker
- * (observable through the `airplay-any:picker` DOM event). The Safari-only part — the actual
- * device picker — is exercised on a real device (see README).
+ *
+ * Chromium has no AirPlay API, so the content script's AirPlay adapter runs in simulation
+ * (settings.simulate, settable only through extension storage): the picker call is observable as the
+ * `airplay-any:picker` DOM event and the test flips the "wireless" state with `airplay-any:sim`.
+ * Everything else is real: MSE and progressive playback, seeking, the hook, Resource Timing, the UI.
+ * The actual device picker and receiver are exercised on a real Safari (see README).
  */
 import { createRequire } from 'node:module';
 // Resolve playwright with CommonJS rules so a globally installed copy (NODE_PATH) works too.
@@ -17,7 +19,12 @@ import { startServer } from './server.mjs';
 
 const EXT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'extension');
 const results = [];
-function step(name, fn) { return (async () => { try { await fn(); results.push(['ok', name]); console.log('  ✓', name); } catch (e) { results.push(['fail', name, e]); console.log('  ✗', name, '\n    ', String(e && e.stack || e).split('\n').slice(0, 4).join('\n     ')); } })(); }
+function step(name, fn) {
+  return (async () => {
+    try { await fn(); results.push(['ok', name]); console.log('  ✓', name); }
+    catch (e) { results.push(['fail', name, e]); console.log('  ✗', name, '\n    ', String((e && e.stack) || e).split('\n').slice(0, 5).join('\n     ')); }
+  })();
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function waitFor(fn, { timeout = 8000, interval = 100, label = 'condition' } = {}) {
   const t0 = Date.now();
@@ -29,7 +36,7 @@ async function waitFor(fn, { timeout = 8000, interval = 100, label = 'condition'
   }
 }
 
-const { server, origin } = await startServer(0);
+const { server, origin, hits } = await startServer(0);
 const userDir = await mkdtemp(path.join(os.tmpdir(), 'apa-'));
 const context = await chromium.launchPersistentContext(userDir, {
   channel: 'chromium',
@@ -41,135 +48,234 @@ let sw = context.serviceWorkers()[0];
 if (!sw) sw = await context.waitForEvent('serviceworker', { timeout: 15000 });
 const extId = new URL(sw.url()).host;
 console.log('extension id', extId);
+const setSettings = (patch) => sw.evaluate(async (patch) => {
+  const cur = (await chrome.storage.local.get('settings')).settings || {};
+  await chrome.storage.local.set({ settings: Object.assign({}, cur, patch) });
+}, patch);
+await setSettings({ simulate: true });
 
 const page = await context.newPage();
 const consoleErrors = [];
 page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
 page.on('pageerror', (e) => consoleErrors.push('pageerror: ' + e.message));
 await page.goto(origin + '/index.html');
-await page.waitForFunction(() => window.__ready === true);
+await page.waitForFunction(() => window.__ready === true && window.__mseReady === true);
 
 const host = page.locator('airplay-any-host');
+const remote = host.locator('.apa-remote');
+const panel = host.locator('.apa-panel');
+const U = (p) => origin + p;
+const inPage = (fn, arg) => page.evaluate(fn, arg);
+const video = (id) => ({
+  paused: () => inPage((id) => document.getElementById(id).paused, id),
+  time: () => inPage((id) => document.getElementById(id).currentTime, id),
+});
+const remoteState = () => remote.evaluate((el) => (el.style.display === 'none' ? 'hidden' : el.getAttribute('data-state'))).catch(() => 'absent');
+const remoteStatus = () => remote.getAttribute('data-status');
+const remoteVideo = (fn) => remote.locator('video').evaluate(fn);
+const pickerCalls = () => inPage(() => (window.__pickerCalls || []).map((c) => c.src));
+const sim = (detail) => inPage((d) => window.__sim(d), detail);
+
 // Badges only exist for videos that are on screen (IntersectionObserver), so scroll the video into view first.
 const badgeFor = async (id) => {
-  await page.evaluate((id) => { const v = document.getElementById(id); if (v) v.scrollIntoView({ block: 'center' }); }, id);
+  await inPage((id) => { const v = document.getElementById(id); if (v) v.scrollIntoView({ block: 'center' }); }, id);
   await sleep(250);
-  return page.evaluate((id) => {
-  const v = document.getElementById(id);
-  const host = document.querySelector('airplay-any-host');
-  if (!v || !host) return null;
-  const r = v.getBoundingClientRect();
-  const badges = [...host.shadowRoot.querySelectorAll('.apa-badge')].filter((b) => b.style.display !== 'none');
-  for (const b of badges) {
-    const m = /translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)/.exec(b.style.transform || '');
-    if (!m) continue;
-    const x = +m[1], y = +m[2];
-    if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return b.getAttribute('data-apa-id');
-  }
-  return null;
+  return inPage((id) => {
+    const v = document.getElementById(id);
+    const host = document.querySelector('airplay-any-host');
+    if (!v || !host) return null;
+    const r = v.getBoundingClientRect();
+    for (const b of host.shadowRoot.querySelectorAll('.apa-badge')) {
+      if (b.style.display === 'none') continue;
+      const m = /translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)/.exec(b.style.transform || '');
+      if (m && +m[1] >= r.left && +m[1] <= r.right && +m[2] >= r.top && +m[2] <= r.bottom) return b.getAttribute('data-apa-id');
+    }
+    return null;
   }, id);
 };
+const openPanelFor = async (id) => {
+  if (await panel.count()) { await page.keyboard.press('Escape'); await waitFor(async () => (await panel.count()) === 0, { label: 'panel closed' }); }
+  const badgeId = await waitFor(() => badgeFor(id), { label: 'badge for ' + id });
+  await host.locator(`.apa-badge[data-apa-id="${badgeId}"]`).click();
+  await panel.waitFor({ timeout: 5000 });
+};
+const openStreams = async () => {
+  if (!(await panel.locator('.apa-row').count())) await panel.locator('[data-apa-action="streams"]').click();
+  await panel.locator('.apa-row').first().waitFor();
+};
+let tabId = null;
+const frameState = () => sw.evaluate((tabId) => chrome.tabs.sendMessage(tabId, { type: 'getState' }, { frameId: 0 }), tabId);
 
-await step('overlay host + badges appear for the three big videos and the late one', async () => {
+await step('badges appear for the big videos and the late one; none for the tiny one', async () => {
   await waitFor(() => host.count(), { label: 'host' });
   await waitFor(async () => (await badgeFor('native')) && (await badgeFor('mse')) && (await badgeFor('dash')), { label: 'badges' });
   await waitFor(() => badgeFor('late'), { label: 'late badge' });
   assert.equal(await badgeFor('tiny'), null, 'tiny video must not get a badge');
 });
 
-await step('auto-unblock removed the AirPlay restrictions on the native player', async () => {
-  await waitFor(() => page.evaluate(() => { const v = document.getElementById('native'); return !v.hasAttribute('disableremoteplayback') && v.getAttribute('x-webkit-airplay') === 'allow' && v.disableRemotePlayback === false; }), { label: 'unblock' });
+await step('AirPlay is unblocked on the direct-source player only; the MSE player is left exactly as the page set it', async () => {
+  await waitFor(() => inPage(() => { const v = document.getElementById('native'); return !v.hasAttribute('disableremoteplayback') && v.getAttribute('x-webkit-airplay') === 'allow' && v.disableRemotePlayback === false; }), { label: 'native unblocked' });
+  await sleep(600);
+  const mse = await inPage(() => { const v = document.getElementById('mse'); return { drp: v.disableRemotePlayback, attr: v.hasAttribute('disableremoteplayback'), wk: v.getAttribute('x-webkit-airplay') }; });
+  assert.deepEqual(mse, { drp: true, attr: true, wk: 'deny' }, 'remote playback must stay disabled on an MSE element');
+  assert.equal(await inPage(() => document.getElementById('late').getAttribute('x-webkit-airplay')), null, 'unrestricted players are not modified');
 });
 
-await step('MAIN-world hook is alive and HLS master was captured and probed (1080p)', async () => {
-  // Ask the content script directly for its state (same path the popup uses, minus the popup).
-  const tabId = await sw.evaluate(async () => { const tabs = await chrome.tabs.query({}); const t = tabs.find((x) => x.url && x.url.includes('/index.html')); return t ? t.id : null; });
+await step('streams are captured without any extra request; master playlist parsed (1080p) and ranked first', async () => {
+  tabId = await sw.evaluate(async () => { const tabs = await chrome.tabs.query({}); const t = tabs.find((x) => x.url && x.url.includes('/index.html')); return t ? t.id : null; });
   assert.ok(tabId != null, 'tab id');
-  globalThis.__tabId = tabId;
   const rep = await waitFor(async () => {
-    const r = await sw.evaluate((tabId) => chrome.tabs.sendMessage(tabId, { type: 'getState' }, { frameId: 0 }), tabId);
+    const r = await frameState();
     if (!r || !r.hookAlive) return null;
-    const master = r.streams.find((s) => s.url.endsWith('/hls/master.m3u8'));
-    if (!master || master.kind !== 'hls-master' || master.resolution !== '1080p') return null;
-    return r;
-  }, { label: 'report with probed master', timeout: 10000 });
-  assert.equal(rep.streams[0].url, origin + '/hls/master.m3u8', 'master ranks first');
-  const kinds = Object.fromEntries(rep.streams.map((s) => [s.url.replace(origin, ''), s.kind]));
-  assert.equal(kinds['/hls/1080p/index.m3u8'], 'hls-media');
-  assert.equal(kinds['/dash/manifest.mpd'], 'dash');
-  assert.equal(kinds['/hls/1080p/seg0.ts'], 'segment');
-  assert.equal(kinds['/media/clip.mp4'], 'mp4', 'element source with a known extension keeps its kind');
-  const mse = rep.videos.find((v) => v.isBlob && v.strategy === 'proxy');
-  assert.ok(mse, 'blob video plans to use the proxy');
-  assert.equal(mse.best.url, origin + '/hls/master.m3u8');
-  const native = rep.videos.find((v) => v.directUrl === origin + '/media/clip.mp4');
-  assert.equal(native.strategy, 'element');
-  assert.equal(native.unblocked, true);
+    const master = r.streams.find((s) => s.url === U('/hls/master.m3u8'));
+    return master && master.kind === 'hls-master' && master.resolution === '1080p' ? r : null;
+  }, { label: 'state with parsed master', timeout: 10000 });
+  assert.equal(rep.streams[0].url, U('/hls/master.m3u8'), 'master ranks first');
+  const byPath = Object.fromEntries(rep.streams.map((s) => [s.url.replace(origin, ''), s]));
+  assert.deepEqual(byPath['/hls/master.m3u8'].qualities.map((q) => q.label), ['1080p', '720p']);
+  assert.equal(byPath['/hls/1080p/index.m3u8'].kind, 'hls-media');
+  assert.equal(byPath['/dash/manifest.mpd'].kind, 'dash');
+  assert.equal(byPath['/hls/1080p/seg0.ts'].kind, 'segment');
+  assert.equal(byPath['/media/movie.mp4'].kind, 'mp4');
+  assert.equal(byPath['/hls/other/plain.m3u8'].resolution, '', 'a playlist seen only by Resource Timing is not read yet');
+  const mse = rep.videos.find((v) => v.isBlob && v.best && v.best.url === U('/hls/master.m3u8'));
+  assert.ok(mse && mse.strategy === 'proxy' && mse.unblocked === false, 'blob video plans the remote and is not unblocked');
+  const native = rep.videos.find((v) => v.directUrl === U('/media/clip.mp4'));
+  assert.ok(native.strategy === 'element' && native.unblocked === true);
+  await sleep(700);
+  assert.equal(hits['/hls/master.m3u8'], 1, 'master fetched by the page only');
+  assert.equal(hits['/hls/other/plain.m3u8'], 1, 'no background probe before the user opens the panel');
 });
 
-await step('badge opens the panel for the MSE video; master playlist row is first and marked best', async () => {
-  const id = await badgeFor('mse');
-  await host.locator(`.apa-badge[data-apa-id="${id}"]`).click();
-  const panel = host.locator('.apa-panel');
-  await panel.waitFor({ timeout: 5000 });
+await step('panel for the MSE video: remote strategy, quality chips, lazy probe on open, collapsed stream list', async () => {
+  await openPanelFor('mse');
   assert.equal(await panel.locator('.apa-primary').getAttribute('data-apa-primary'), 'proxy');
-  const rows = panel.locator('.apa-row');
-  assert.equal(await rows.first().getAttribute('data-apa-kind'), 'hls-master');
-  assert.ok((await rows.first().getAttribute('class')).includes('best'));
-  assert.ok((await rows.first().locator('.apa-tag.res').textContent()).includes('1080p'));
-  const dashRow = panel.locator('.apa-row[data-apa-kind="dash"]');
-  assert.equal(await dashRow.count(), 1);
-  assert.ok((await dashRow.getAttribute('class')).includes('dim'));
+  assert.deepEqual(await panel.locator('.apa-chip').evaluateAll((els) => els.map((e) => e.getAttribute('data-apa-quality'))), ['auto', '1080', '720']);
+  assert.ok((await panel.locator('.apa-chip.sel').getAttribute('data-apa-quality')) === 'auto', 'adaptive is the default');
+  assert.equal(await panel.locator('.apa-row').count(), 0, 'stream list starts collapsed');
+  await openStreams();
+  const first = panel.locator('.apa-row').first();
+  assert.equal(await first.getAttribute('data-apa-kind'), 'hls-master');
+  assert.ok((await first.getAttribute('class')).includes('best'));
+  assert.ok((await panel.locator('.apa-row[data-apa-kind="dash"]').getAttribute('class')).includes('dim'));
+  await waitFor(() => hits['/hls/other/plain.m3u8'] === 2, { label: 'lazy probe of the unknown playlist' });
+  await waitFor(async () => (await panel.locator(`.apa-row[data-apa-url="${U('/hls/other/plain.m3u8')}"] .apa-tag.res`).count()) === 1, { label: 'probed playlist shows its resolution' });
+  const box = await panel.boundingBox();
+  assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= 1100 && box.y + box.height <= 900, 'panel stays inside the viewport');
 });
 
-await step('primary action starts the proxy player with the master playlist, pauses the page player and asks for the picker', async () => {
-  await page.evaluate(() => { const v = document.getElementById('mse'); v.play().catch(() => {}); });
-  await host.locator('.apa-panel .apa-primary').click();
-  const proxy = host.locator('.apa-proxy');
-  await waitFor(() => proxy.evaluate((el) => el.style.display !== 'none'), { label: 'proxy visible' });
-  const src = await proxy.locator('video').evaluate((v) => v.getAttribute('src'));
-  assert.equal(src, origin + '/hls/master.m3u8');
-  const calls = await page.evaluate(() => window.__pickerCalls || []);
-  assert.ok(calls.some((c) => c.src === origin + '/hls/master.m3u8'), 'picker attempted for proxy video: ' + JSON.stringify(calls));
-  assert.equal(await page.evaluate(() => document.getElementById('mse').paused), true, 'page player paused');
-  assert.equal(await host.locator('.apa-panel [data-apa-action="stop"]').count(), 1, 'stop button appears');
-});
-
-await step('stop returns to the page player and hides the proxy', async () => {
-  await host.locator('.apa-panel [data-apa-action="stop"]').click();
-  await waitFor(() => host.locator('.apa-proxy').evaluate((el) => el.style.display === 'none'), { label: 'proxy hidden' });
-  await waitFor(() => page.evaluate(() => !document.getElementById('mse').paused), { label: 'page player resumed' });
-  await page.keyboard.press('Escape');
-  await waitFor(async () => (await host.locator('.apa-panel').count()) === 0, { label: 'panel closed' });
-});
-
-await step('native player: primary action AirPlays the element itself (strategy element)', async () => {
-  const id = await badgeFor('native');
-  await host.locator(`.apa-badge[data-apa-id="${id}"]`).click();
-  const panel = host.locator('.apa-panel');
-  await panel.waitFor();
-  assert.equal(await panel.locator('.apa-primary').getAttribute('data-apa-primary'), 'element');
+await step('arming: the remote appears, the picker is requested, and the page player keeps playing untouched', async () => {
+  assert.equal(await video('mse').paused(), false, 'fixture player is playing');
   await panel.locator('.apa-primary').click();
-  const calls = await page.evaluate(() => window.__pickerCalls || []);
-  assert.ok(calls.some((c) => c.src === origin + '/media/clip.mp4'), 'picker attempted for the page element: ' + JSON.stringify(calls));
-  await page.keyboard.press('Escape');
+  await waitFor(async () => (await remoteState()) === 'arming', { label: 'remote arming' });
+  assert.equal(await panel.count(), 0, 'panel closes so it never overlaps the remote');
+  assert.equal(await remoteVideo((v) => v.getAttribute('src')), U('/hls/master.m3u8'));
+  assert.ok((await pickerCalls()).includes(U('/hls/master.m3u8')), 'picker requested for the remote');
+  assert.equal(await remoteVideo((v) => v.paused), true, 'the remote itself never plays locally');
+  const t0 = await video('mse').time();
+  await sleep(600);
+  assert.equal(await video('mse').paused(), false, 'page player is not paused before a device is chosen');
+  assert.ok((await video('mse').time()) > t0, 'page player keeps advancing');
+  assert.equal(await remote.locator('.apa-r-ctl').isVisible(), false, 'no transport controls until connected');
 });
 
-await step('a stream row can be sent to the proxy explicitly', async () => {
-  const id = await badgeFor('dash');
-  await host.locator(`.apa-badge[data-apa-id="${id}"]`).click();
-  const panel = host.locator('.apa-panel');
-  await panel.waitFor();
-  await panel.locator(`.apa-row[data-apa-url="${origin}/hls/1080p/index.m3u8"] .apa-ib.play`).click();
-  const src = await host.locator('.apa-proxy video').evaluate((v) => v.getAttribute('src'));
-  assert.equal(src, origin + '/hls/1080p/index.m3u8');
-  await host.locator('.apa-panel [data-apa-action="stop"]').click();
-  await page.keyboard.press('Escape');
+await step('connected: the page player is paused and kept paused', async () => {
+  await sim({ target: 'proxy', wireless: true });
+  await waitFor(async () => (await remoteState()) === 'connected', { label: 'connected' });
+  await waitFor(() => video('mse').paused(), { label: 'page player paused' });
+  await inPage(() => document.getElementById('mse').play().catch(() => {}));
+  await waitFor(() => video('mse').paused(), { label: 'page player paused again by the guard' });
+  assert.equal(await remote.locator('[data-act="stop"]').isVisible(), true, 'Stop button is shown');
+  const id = await badgeFor('mse');
+  await waitFor(() => host.locator(`.apa-badge[data-apa-id="${id}"]`).evaluate((b) => b.classList.contains('on')), { label: 'badge shows On TV' });
+});
+
+await step('a stream that cannot be played ends in a clear "not responding" state with a restart button', async () => {
+  await waitFor(async () => (await remoteStatus()) === 'remoteFailed', { label: 'failed status', timeout: 15000 });
+  assert.equal(await remote.locator('[data-act="restart"]').isVisible(), true);
+  assert.equal(await remoteState(), 'connected', 'the session is kept so the user can restart or pick another stream');
+});
+
+await step('switching to another stream inside the session plays it; transport controls work', async () => {
+  await openPanelFor('mse');
+  assert.equal(await panel.locator('[data-apa-action="stop"]').count(), 1, 'panel shows the running session');
+  await openStreams();
+  await panel.locator(`.apa-row[data-apa-url="${U('/media/movie.mp4')}"] [data-apa-action="play-stream"]`).click();
+  await waitFor(async () => (await remoteStatus()) === 'remotePlaying', { label: 'playing status', timeout: 10000 });
+  assert.equal(await remoteVideo((v) => v.getAttribute('src')), U('/media/movie.mp4'));
+  await waitFor(() => remoteVideo((v) => v.currentTime > 0.3), { label: 'remote advances' });
+  await remote.locator('[data-act="fwd"]').click();
+  await remote.locator('[data-act="fwd"]').click();
+  await waitFor(() => remoteVideo((v) => v.currentTime > 19), { label: 'seek forward' });
+  await remote.locator('[data-act="toggle"]').click();
+  await waitFor(async () => (await remoteStatus()) === 'remotePaused', { label: 'paused status' });
+  await remote.locator('[data-act="toggle"]').click();
+  await waitFor(async () => (await remoteStatus()) === 'remotePlaying', { label: 'playing again' });
+  assert.equal(await video('mse').paused(), true, 'page player still paused');
+  const box = await remote.boundingBox();
+  const vbox = await page.locator('#mse').boundingBox();
+  assert.ok(box.height < 130, 'remote is compact: ' + box.height);
+  assert.ok(box.y + box.height <= vbox.y + vbox.height + 1 && box.y >= vbox.y, 'remote sits on the lower edge of the player');
+});
+
+await step('Stop hands playback back to the page player at the same position, still playing', async () => {
+  const pos = await remoteVideo((v) => v.currentTime);
+  await remote.locator('[data-act="stop"]').click();
+  await waitFor(async () => (await remoteState()) === 'hidden', { label: 'remote hidden' });
+  await waitFor(async () => !(await video('mse').paused()), { label: 'page player resumed' });
+  const t = await video('mse').time();
+  assert.ok(Math.abs(t - pos) < 3, `page player continues near ${pos.toFixed(1)}s (is at ${t.toFixed(1)}s)`);
+  assert.equal(await remoteVideo((v) => v.getAttribute('src')), null, 'remote released its stream');
+});
+
+await step('on connect the remote starts from the page player position; AirPlay switched off from the system returns to the page', async () => {
+  await openPanelFor('mse');
+  await openStreams();
+  await panel.locator(`.apa-row[data-apa-url="${U('/media/movie.mp4')}"] [data-apa-action="play-stream"]`).click();
+  await waitFor(async () => (await remoteState()) === 'arming', { label: 'arming' });
+  const before = await video('mse').time();
+  assert.ok(before > 15, 'page player is well into the video');
+  await sim({ target: 'proxy', wireless: true });
+  await waitFor(async () => (await remoteStatus()) === 'remotePlaying', { label: 'playing', timeout: 10000 });
+  const start = await remoteVideo((v) => v.currentTime);
+  assert.ok(start >= before - 1 && start < before + 6, `remote starts near ${before.toFixed(1)}s (is at ${start.toFixed(1)}s)`);
+  await sim({ target: 'proxy', wireless: false });
+  await waitFor(async () => (await remoteState()) === 'hidden', { label: 'session ends after the grace period', timeout: 6000 });
+  await waitFor(async () => !(await video('mse').paused()), { label: 'page player resumed' });
+});
+
+await step('fixed quality: the top variant is used, with automatic fallback to the adaptive playlist; dismissing an armed remote changes nothing', async () => {
+  await setSettings({ fixedQuality: true });
+  await openPanelFor('mse');
+  await waitFor(async () => (await panel.locator('.apa-chip.sel').getAttribute('data-apa-quality')) === '1080', { label: '1080p preselected' });
+  await inPage(() => { window.__srcLog = []; });
+  await panel.locator('.apa-primary').click();
+  await waitFor(async () => (await remoteState()) === 'arming', { label: 'arming' });
+  assert.ok((await pickerCalls()).includes(U('/hls/1080p/index.m3u8')), 'picker requested for the 1080p variant');
+  await waitFor(() => remoteVideo((v) => v.getAttribute('src')).then((s) => s === U('/hls/master.m3u8')), { label: 'fallback to master after the variant failed', timeout: 8000 });
+  assert.equal(await video('mse').paused(), false, 'page player untouched while arming');
+  await remote.locator('[data-act="dismiss"]').click();
+  await waitFor(async () => (await remoteState()) === 'hidden', { label: 'remote dismissed' });
+  assert.equal(await video('mse').paused(), false, 'page player still playing');
+  await setSettings({ fixedQuality: false });
+});
+
+await step('direct-source player AirPlays itself (no remote); switching it to MSE restores the page restrictions', async () => {
+  await openPanelFor('native');
+  assert.equal(await panel.locator('.apa-primary').getAttribute('data-apa-primary'), 'element');
+  assert.equal(await panel.locator('.apa-chip').count(), 0);
+  await panel.locator('.apa-primary').click();
+  assert.ok((await pickerCalls()).includes(U('/media/clip.mp4')), 'picker requested for the page element');
+  assert.equal(await remoteState(), 'hidden');
+  await inPage(() => { const v = document.getElementById('native'); v.src = URL.createObjectURL(new MediaSource()); });
+  await waitFor(() => inPage(() => { const v = document.getElementById('native'); return v.disableRemotePlayback === true && v.getAttribute('x-webkit-airplay') === 'deny'; }), { label: 'restrictions restored for the MSE source' });
+  await sleep(500);
+  assert.equal(await inPage(() => document.getElementById('native').disableRemotePlayback), true, 'and they stay restored');
 });
 
 await step('video inside a shadow root attached after load gets a badge', async () => {
-  await page.evaluate(() => document.getElementById('shadow-host').scrollIntoView({ block: 'center' }));
-  await waitFor(() => page.evaluate(() => {
+  await inPage(() => document.getElementById('shadow-host').scrollIntoView({ block: 'center' }));
+  await waitFor(() => inPage(() => {
     const hostEl = document.getElementById('shadow-host');
     const v = hostEl && hostEl.shadowRoot && hostEl.shadowRoot.getElementById('sv');
     const h = document.querySelector('airplay-any-host');
@@ -180,33 +286,44 @@ await step('video inside a shadow root attached after load gets a badge', async 
       const m = /translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)/.exec(b.style.transform || '');
       return m && +m[1] >= r.left && +m[1] <= r.right && +m[2] >= r.top && +m[2] <= r.bottom;
     });
-  }), { label: 'shadow video badge', timeout: 10000 });
+  }), { label: 'shadow video badge', timeout: 15000 });
 });
 
 await step('video inside an iframe gets its own badge', async () => {
   const frame = page.frames().find((f) => f.url().endsWith('/frame.html'));
   assert.ok(frame, 'frame found');
-  await page.evaluate(() => document.getElementById('frame').scrollIntoView({ block: 'center' }));
+  await inPage(() => document.getElementById('frame').scrollIntoView({ block: 'center' }));
   await waitFor(() => frame.evaluate(() => { const h = document.querySelector('airplay-any-host'); return h && [...h.shadowRoot.querySelectorAll('.apa-badge')].some((b) => b.style.display !== 'none'); }), { label: 'frame badge' });
 });
 
-await step('popup lists videos (incl. the frame) and streams, and its AirPlay button reaches the page', async () => {
+await step('popup: lays out at a fixed width whatever the viewport, lists videos, starts and stops AirPlay, toggles badges', async () => {
   const popup = await context.newPage();
-  await popup.goto(`chrome-extension://${extId}/popup/popup.html?tabId=${globalThis.__tabId}`);
-  await waitFor(async () => (await popup.locator('.card').count()) >= 5, { label: 'popup cards (4 top + 1 frame)' });
+  await popup.setViewportSize({ width: 900, height: 700 });
+  await popup.goto(`chrome-extension://${extId}/popup/popup.html?tabId=${tabId}`);
+  await waitFor(async () => (await popup.locator('.card').count()) >= 5, { label: 'popup cards' });
+  const width = () => popup.evaluate(() => ({ html: document.documentElement.getBoundingClientRect().width, card: document.querySelector('.card').getBoundingClientRect().width }));
+  assert.deepEqual(await width(), { html: 380, card: 352 }, 'fixed layout width');
+  await popup.setViewportSize({ width: 40, height: 400 });  // a shrink-wrapping popover offers no width of its own
+  assert.deepEqual(await width(), { html: 380, card: 352 }, 'layout does not collapse with the viewport');
+  await popup.setViewportSize({ width: 900, height: 700 });
   assert.ok(await popup.locator('#hook').textContent(), 'hook status shown');
-  const frameCards = await popup.locator('.card[data-frame-id]:not([data-frame-id="0"])').count();
-  assert.equal(frameCards, 1, 'one card from the iframe');
-  const first = popup.locator('.stream').first();
-  assert.ok((await first.locator('.kind').textContent()).length > 0);
-  assert.ok((await first.locator('.url').getAttribute('title')).endsWith('/hls/master.m3u8'), 'master playlist first in popup');
-  const before = (await page.evaluate(() => (window.__pickerCalls || []).length));
-  const mseCard = popup.locator('.card').filter({ hasText: 'master.m3u8' }).first();
-  await mseCard.locator('button.primary').click();
-  await waitFor(() => page.evaluate((n) => (window.__pickerCalls || []).length > n, before), { label: 'picker via popup' });
-  await popup.locator('#s-showBadges').uncheck();
-  await waitFor(() => page.evaluate(() => { const h = document.querySelector('airplay-any-host'); return [...h.shadowRoot.querySelectorAll('.apa-badge')].every((b) => b.style.display === 'none'); }), { label: 'badges hidden by setting' });
-  await popup.locator('#s-showBadges').check();
+  assert.equal(await popup.locator('.card[data-frame-id]:not([data-frame-id="0"])').count(), 1, 'one card from the iframe');
+  await popup.locator('#streams-box > summary').click();
+  assert.ok((await popup.locator('.stream .url').first().getAttribute('title')).endsWith('/hls/master.m3u8'), 'master playlist first in popup');
+
+  const mseCard = popup.locator('.card').filter({ hasText: 'до 1080p' }).or(popup.locator('.card').filter({ hasText: 'up to 1080p' })).first();
+  const before = (await pickerCalls()).length;
+  await mseCard.locator('[data-action="airplay"]').click();
+  await waitFor(async () => (await pickerCalls()).length > before, { label: 'picker via popup' });
+  await sim({ target: 'proxy', wireless: true });
+  await waitFor(async () => (await popup.locator('[data-action="stop"]').count()) === 1, { label: 'popup shows the session', timeout: 6000 });
+  await popup.locator('[data-action="stop"]').click();
+  await waitFor(async () => (await remoteState()) === 'hidden', { label: 'stopped from popup' });
+
+  await popup.locator('#settings-box > summary').click();
+  await popup.locator('#s-showBadges + i').click();
+  await waitFor(() => inPage(() => { const h = document.querySelector('airplay-any-host'); return [...h.shadowRoot.querySelectorAll('.apa-badge')].every((b) => b.style.display === 'none'); }), { label: 'badges hidden by setting' });
+  await popup.locator('#s-showBadges + i').click();
   await waitFor(() => badgeFor('mse'), { label: 'badges back' });
   await popup.close();
 });

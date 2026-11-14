@@ -85,10 +85,15 @@
 
   /**
    * Parse an HLS playlist body.
-   * @returns {{isMaster:boolean, isMedia:boolean, variants:Array<{bandwidth:number,width:number,height:number,codecs:string}>, isLive:boolean, hasKey:boolean}}
+   * `baseUrl` (the playlist's own URL) lets variant URIs be resolved to absolute URLs.
+   * `separateAudio` is true when the master carries audio as separate renditions: a variant playlist
+   * played on its own would then be silent, so a fixed quality cannot be offered.
+   * @returns {{isMaster:boolean, isMedia:boolean, variants:Array<{bandwidth:number,width:number,height:number,codecs:string,uri:string,url:(string|null),audio:string}>, isLive:boolean, hasKey:boolean, separateAudio:boolean, maxHeight:number}}
    */
-  function parseM3U8(body) {
-    const out = { isMaster: false, isMedia: false, variants: [], isLive: false, hasKey: false, maxHeight: 0 };
+  function parseM3U8(body, baseUrl) {
+    const out = { isMaster: false, isMedia: false, variants: [], isLive: false, hasKey: false, maxHeight: 0, separateAudio: false };
+    let audioRenditionWithUri = false;
+    let variantWithAudioGroup = false;
     if (!body || typeof body !== 'string') return out;
     const lines = body.split(/\r?\n/);
     if (!/^﻿?#EXTM3U/.test(lines[0] || '')) return out;
@@ -100,15 +105,29 @@
         const bw = /(?:^|,)(?:AVERAGE-)?BANDWIDTH=(\d+)/.exec(attrs);
         const res = /RESOLUTION=(\d+)x(\d+)/.exec(attrs);
         const codecs = /CODECS="([^"]*)"/.exec(attrs);
+        const audio = /(?:^|,)AUDIO="([^"]*)"/.exec(attrs);
+        let uri = '';
+        for (let j = i + 1; j < lines.length; j++) {
+          const next = lines[j].trim();
+          if (!next) continue;
+          if (!next.startsWith('#')) uri = next;
+          break;
+        }
         const v = {
           bandwidth: bw ? parseInt(bw[1], 10) : 0,
           width: res ? parseInt(res[1], 10) : 0,
           height: res ? parseInt(res[2], 10) : 0,
           codecs: codecs ? codecs[1] : '',
-          uri: (lines[i + 1] || '').trim(),
+          uri,
+          url: null,
+          audio: audio ? audio[1] : '',
         };
+        if (uri && baseUrl) { const abs = safeUrl(uri, baseUrl); v.url = abs && /^https?:$/.test(abs.protocol) ? abs.href : null; }
+        if (v.audio) variantWithAudioGroup = true;
         out.variants.push(v);
         if (v.height > out.maxHeight) out.maxHeight = v.height;
+      } else if (line.startsWith('#EXT-X-MEDIA:')) {
+        if (/TYPE=AUDIO/.test(line) && /URI="[^"]+"/.test(line)) audioRenditionWithUri = true;
       } else if (line.startsWith('#EXTINF:')) {
         out.isMedia = true;
       } else if (line.startsWith('#EXT-X-KEY:') && !/METHOD=NONE/.test(line)) {
@@ -118,6 +137,7 @@
       }
     }
     if (out.isMedia && !lines.some((l) => l.trim() === '#EXT-X-ENDLIST')) out.isLive = true;
+    out.separateAudio = audioRenditionWithUri && variantWithAudioGroup;
     return out;
   }
 
@@ -141,7 +161,7 @@
     } else if (ext === 'm3u8' || ext === 'm3u' || /mpegurl/.test(ct)) {
       result.kind = KIND.HLS;
       if (info.body) {
-        const parsed = parseM3U8(info.body);
+        const parsed = parseM3U8(info.body, u.href);
         result.detail = parsed;
         if (parsed.isMaster) result.kind = KIND.HLS_MASTER;
         else if (parsed.isMedia) result.kind = KIND.HLS_MEDIA;
@@ -183,20 +203,51 @@
     return result;
   }
 
-  /** Human-ish label key for a kind (i18n message name). */
-  function kindMessageKey(kind) {
+  /** Short label key for compact UI rows. */
+  function kindShortKey(kind) {
     switch (kind) {
-      case KIND.HLS_MASTER: return 'kindHlsMaster';
-      case KIND.HLS_MEDIA: return 'kindHlsMedia';
-      case KIND.HLS: return 'kindHls';
-      case KIND.MP4: return 'kindMp4';
-      case KIND.DIRECT: return 'sourceDirect';
-      case KIND.DASH: return 'kindDash';
-      case KIND.WEBM: return 'kindWebm';
-      case KIND.SEGMENT: return 'kindSegment';
-      case KIND.BLOB: return 'sourceDirectBlob';
-      default: return 'kindUnknown';
+      case KIND.HLS_MASTER: return 'kindShortHlsMaster';
+      case KIND.HLS_MEDIA: return 'kindShortHlsMedia';
+      case KIND.HLS: return 'kindShortHls';
+      case KIND.MP4: return 'kindShortMp4';
+      case KIND.DIRECT: return 'kindShortDirect';
+      case KIND.DASH: return 'kindShortDash';
+      case KIND.WEBM: return 'kindShortWebm';
+      case KIND.SEGMENT: return 'kindShortSegment';
+      default: return 'kindShortUnknown';
     }
+  }
+
+  function heightLabel(h) {
+    if (!h) return '';
+    return h >= 2160 ? '4K' : h + 'p';
+  }
+
+  /**
+   * Fixed-quality choices of a master playlist: one entry per resolution (best bitrate wins), best first.
+   * Empty when the playlist is not a parsed master, when audio lives in separate renditions, or when
+   * variants carry no resolution — in those cases only the adaptive master itself is safe to play.
+   * Playing one variant directly means the receiver never switches bitrate mid-stream, which is where
+   * streams with misaligned keyframes show decoding artifacts.
+   */
+  function qualityOptions(cand) {
+    const d = cand && cand.detail;
+    if (!d || !d.isMaster || d.separateAudio || !d.variants) return [];
+    const byHeight = new Map();
+    for (const v of d.variants) {
+      if (!v.url || !v.height) continue;
+      if (v.codecs && !/avc|hvc|hev|vp0?9|av01|dvh/i.test(v.codecs)) continue; // audio-only rendition
+      const cur = byHeight.get(v.height);
+      if (!cur || v.bandwidth > cur.bandwidth) byHeight.set(v.height, v);
+    }
+    return [...byHeight.values()]
+      .sort((a, b) => b.height - a.height)
+      .map((v) => ({ height: v.height, label: heightLabel(v.height), url: v.url, bandwidth: v.bandwidth }));
+  }
+
+  function hostOf(url) {
+    const u = safeUrl(url);
+    return u ? u.host : '';
   }
 
   /** Normalise a URL for de-duplication (drop hash; keep query — tokens matter). */
@@ -229,13 +280,13 @@
     if (!detail || !detail.variants || !detail.variants.length) return '';
     const best = detail.variants.reduce((m, v) => (v.height > (m ? m.height : 0) ? v : m), null);
     if (!best || !best.height) return '';
-    if (best.height >= 2160) return '4K';
-    return best.height + 'p';
+    return heightLabel(best.height);
   }
 
   return {
     KIND, SCORE, PLAYABLE,
-    looksLikeMedia, classify, parseM3U8, kindMessageKey, dedupeKey, rank, shortName, formatResolution, safeUrl,
+    looksLikeMedia, classify, parseM3U8, kindShortKey, dedupeKey, rank, shortName, formatResolution, safeUrl,
+    qualityOptions, heightLabel, hostOf,
     isTextManifest(url, contentType) {
       const u = safeUrl(url);
       if (!u) return false;

@@ -1,57 +1,242 @@
 {
-  "extName": { "message": "AirPlay Any Video" },
-  "extDescription": { "message": "Send any web video to Apple TV / AirPlay in full quality — just the player, not the whole screen. Unblocks AirPlay on players that disable it and finds the real HLS/MP4 stream behind MSE players." },
-
-  "badgeTitle": { "message": "AirPlay this video" },
-  "panelTitle": { "message": "AirPlay" },
-  "actionAirPlay": { "message": "AirPlay this video" },
-  "actionAirPlayOriginal": { "message": "AirPlay the page player (unblocked)" },
-  "actionFullscreen": { "message": "Open in native player (AirPlay button inside)" },
-  "actionOpenTab": { "message": "Open stream in a new tab" },
-  "actionCopy": { "message": "Copy stream URL" },
-  "actionStop": { "message": "Stop & return to page player" },
-  "actionHide": { "message": "Hide badge on this page" },
-  "actionRescan": { "message": "Rescan page" },
-
-  "statusAvailable": { "message": "AirPlay devices available" },
-  "statusUnavailable": { "message": "No AirPlay devices found yet" },
-  "statusUnknown": { "message": "Checking AirPlay availability…" },
-  "statusConnected": { "message": "Playing on AirPlay device" },
-  "statusNoApi": { "message": "This browser has no AirPlay API (use Safari on iPhone/iPad/Mac)" },
-
-  "sourceDirect": { "message": "Direct source of the player" },
-  "sourceDirectBlob": { "message": "Player uses MSE (blob:) — needs the real stream URL" },
-  "kindHlsMaster": { "message": "HLS master playlist (adaptive, best quality)" },
-  "kindHlsMedia": { "message": "HLS playlist (single quality)" },
-  "kindHls": { "message": "HLS playlist" },
-  "kindMp4": { "message": "MP4 / MOV file" },
-  "kindDash": { "message": "DASH manifest — not playable by AirPlay (Safari has no native DASH)" },
-  "kindWebm": { "message": "WebM/other — not playable by AirPlay" },
-  "kindSegment": { "message": "Media segment — not a full stream" },
-  "kindUnknown": { "message": "Unknown media URL" },
-
-  "streamsHeading": { "message": "Streams found on this page" },
-  "noStreams": { "message": "No AirPlay-compatible stream found yet. Press play on the video for a few seconds and reopen this panel." },
-  "drmHint": { "message": "If this is a DRM-protected service (Netflix, Disney+, …), AirPlay of the stream is impossible from a browser." },
-  "copied": { "message": "Copied" },
-  "upTo": { "message": "up to $RES$", "placeholders": { "res": { "content": "$1" } } },
-  "proxyTitle": { "message": "AirPlay remote" },
-  "proxyHint": { "message": "This mini player drives the AirPlay session. Close it to return to the page player." },
-
-  "popupNoVideos": { "message": "No videos detected on this page." },
-  "popupNoTab": { "message": "Open a page with a video and try again." },
-  "popupIosHint": { "message": "On iPhone/iPad Safari only allows the AirPlay picker from a tap inside the page: tap the blue AirPlay badge on the video." },
-  "popupShowBadges": { "message": "Show AirPlay badges on videos" },
-  "popupAutoUnblock": { "message": "Automatically unblock AirPlay on page players" },
-  "popupPauseOriginal": { "message": "Pause the page player while AirPlaying" },
-  "popupHookOn": { "message": "Deep stream capture: on" },
-  "popupHookOff": { "message": "Deep stream capture: unavailable in this Safari (basic capture still works)" },
-  "popupVideos": { "message": "Videos" },
-  "popupVideo": { "message": "Video" },
-  "popupStreams": { "message": "Streams" },
-  "popupFrame": { "message": "in embedded frame" },
-  "popupHighlight": { "message": "Show badge" },
-  "popupAirPlay": { "message": "AirPlay" },
-  "popupOpen": { "message": "Open" },
-  "popupCopy": { "message": "Copy" }
+  "extName": {
+    "message": "AirPlay Any Video"
+  },
+  "extDescription": {
+    "message": "Send any web video to Apple TV / AirPlay in full quality — just the player, not the whole screen. Unblocks AirPlay on players that disable it and finds the real HLS/MP4 stream behind MSE players."
+  },
+  "badgeTitle": {
+    "message": "AirPlay this video"
+  },
+  "badgeOnTv": {
+    "message": "On TV"
+  },
+  "panelTitle": {
+    "message": "AirPlay"
+  },
+  "actionAirPlay": {
+    "message": "Play on TV via AirPlay"
+  },
+  "actionAirPlayOriginal": {
+    "message": "AirPlay the page player"
+  },
+  "actionFullscreen": {
+    "message": "System player"
+  },
+  "actionOpenTab": {
+    "message": "Open stream in a new tab"
+  },
+  "actionCopy": {
+    "message": "Copy stream URL"
+  },
+  "actionHide": {
+    "message": "Hide badge"
+  },
+  "actionRescan": {
+    "message": "Rescan"
+  },
+  "statusAvailable": {
+    "message": "AirPlay devices available"
+  },
+  "statusUnavailable": {
+    "message": "No AirPlay devices found yet"
+  },
+  "statusUnknown": {
+    "message": "Looking for AirPlay devices…"
+  },
+  "statusConnected": {
+    "message": "Playing on AirPlay device"
+  },
+  "statusNoApi": {
+    "message": "No AirPlay API here (use Safari on iPhone/iPad/Mac)"
+  },
+  "sourceDirectBlob": {
+    "message": "The player uses MSE: the real stream URL is needed"
+  },
+  "sourceMediaStream": {
+    "message": "Camera/WebRTC stream: AirPlay cannot play it"
+  },
+  "kindShortHlsMaster": {
+    "message": "HLS · adaptive"
+  },
+  "kindShortHlsMedia": {
+    "message": "HLS · single quality"
+  },
+  "kindShortHls": {
+    "message": "HLS"
+  },
+  "kindShortMp4": {
+    "message": "MP4"
+  },
+  "kindShortDirect": {
+    "message": "Player source"
+  },
+  "kindShortDash": {
+    "message": "DASH · not supported"
+  },
+  "kindShortWebm": {
+    "message": "WebM · not supported"
+  },
+  "kindShortSegment": {
+    "message": "Segment"
+  },
+  "kindShortUnknown": {
+    "message": "Media URL"
+  },
+  "qualityLabel": {
+    "message": "Quality"
+  },
+  "qualityAuto": {
+    "message": "Auto"
+  },
+  "qualityAutoUpTo": {
+    "message": "Auto · up to $RES$",
+    "placeholders": {
+      "res": {
+        "content": "$1"
+      }
+    }
+  },
+  "qualityHint": {
+    "message": "A fixed quality never switches bitrate mid-stream (fewer artifacts); Auto adapts to a weak network."
+  },
+  "otherStreams": {
+    "message": "All streams ($RES$)",
+    "placeholders": {
+      "res": {
+        "content": "$1"
+      }
+    }
+  },
+  "noStreams": {
+    "message": "No AirPlay-compatible stream found yet. Let the video play for a few seconds and open this panel again."
+  },
+  "drmHint": {
+    "message": "DRM-protected services (Netflix, Disney+, …) cannot be sent to AirPlay from a browser."
+  },
+  "copied": {
+    "message": "Copied"
+  },
+  "upTo": {
+    "message": "up to $RES$",
+    "placeholders": {
+      "res": {
+        "content": "$1"
+      }
+    }
+  },
+  "remoteArming": {
+    "message": "Choose an AirPlay device"
+  },
+  "remotePlaying": {
+    "message": "Playing on TV"
+  },
+  "remotePaused": {
+    "message": "Paused · AirPlay"
+  },
+  "remoteTapPlay": {
+    "message": "Tap ▶ to start on TV"
+  },
+  "remoteBuffering": {
+    "message": "Buffering…"
+  },
+  "remoteRecovering": {
+    "message": "Reconnecting the stream…"
+  },
+  "remoteFailed": {
+    "message": "The stream is not responding"
+  },
+  "remoteNative": {
+    "message": "System player"
+  },
+  "remoteDevices": {
+    "message": "Devices"
+  },
+  "remoteRestart": {
+    "message": "Restart stream"
+  },
+  "remoteStop": {
+    "message": "Stop"
+  },
+  "remoteStopLong": {
+    "message": "Stop AirPlay"
+  },
+  "remoteDismiss": {
+    "message": "Close"
+  },
+  "remoteCollapse": {
+    "message": "Collapse"
+  },
+  "panelActiveHint": {
+    "message": "The page player stays paused while AirPlay is on. Stop AirPlay and it continues from the same position."
+  },
+  "popupNoVideos": {
+    "message": "No videos found on this page."
+  },
+  "popupNoTab": {
+    "message": "Open a page with a video and try again."
+  },
+  "popupIosHint": {
+    "message": "On iPhone and iPad the AirPlay device list opens only from a tap inside the page: tap the blue AirPlay badge on the video."
+  },
+  "popupShowBadges": {
+    "message": "AirPlay badges on videos"
+  },
+  "popupAutoUnblock": {
+    "message": "Unblock AirPlay on page players"
+  },
+  "popupPauseOriginal": {
+    "message": "Pause the page player during AirPlay"
+  },
+  "popupFixedQuality": {
+    "message": "Lock the highest quality"
+  },
+  "popupFixedQualityHint": {
+    "message": "No adaptive switching: fewer artifacts, but a weak network may buffer."
+  },
+  "popupDeepCapture": {
+    "message": "Deep stream capture"
+  },
+  "popupDeepCaptureHint": {
+    "message": "Reads fetch/XHR responses to find the playlist. Turn off if a site misbehaves."
+  },
+  "popupHookOn": {
+    "message": "Stream capture is working"
+  },
+  "popupHookOff": {
+    "message": "Deep capture unavailable, basic capture works"
+  },
+  "popupVideo": {
+    "message": "Video"
+  },
+  "popupStreams": {
+    "message": "Streams"
+  },
+  "popupSettings": {
+    "message": "Settings"
+  },
+  "popupFrame": {
+    "message": "in a frame"
+  },
+  "popupHighlight": {
+    "message": "Show on page"
+  },
+  "popupAirPlay": {
+    "message": "AirPlay"
+  },
+  "popupOpen": {
+    "message": "Open"
+  },
+  "popupCopy": {
+    "message": "Copy"
+  },
+  "popupStop": {
+    "message": "Stop AirPlay"
+  },
+  "popupNotPlayable": {
+    "message": "No stream for AirPlay found"
+  },
+  "popupRescan": {
+    "message": "Rescan"
+  }
 }
