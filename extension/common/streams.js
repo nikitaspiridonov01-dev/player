@@ -258,12 +258,49 @@
     return u.href;
   }
 
-  /** Sort candidates: playable first, then score desc, then most recent. */
+  // A page can load several videos one after another (next episode, another clip). Playlists of the
+  // earlier ones stay known, so quality alone must not decide: a stream counts as current only if it
+  // was fetched about as recently as the newest stream of its kind.
+  const FRESH_WINDOW_MS = 20000;
+  const GENERATION_GAP_MS = 3000;
+  const rankClass = (c) => (c.kind === KIND.HLS_MASTER || c.kind === KIND.HLS || c.kind === KIND.HLS_MEDIA ? 'hls' : c.kind);
+  function freshness(list) {
+    const newest = {};
+    for (const c of list) {
+      if (!c.playable || c.isElementSource) continue;
+      const k = rankClass(c);
+      if (!(newest[k] >= (c.usedAt || 0))) newest[k] = c.usedAt || 0;
+    }
+    return (c) => !c.playable || !!c.isElementSource || (c.usedAt || 0) >= (newest[rankClass(c)] || 0) - FRESH_WINDOW_MS;
+  }
+
+  /**
+   * Sort candidates: playable first, then current before stale (see above), then kind, then most
+   * recently used. `usedAt` is when the page last fetched the stream (or one of its variants).
+   */
   function rank(list) {
+    const isFresh = freshness(list);
+    // Streams fetched within a few seconds of each other belong to one "generation" (one video being
+    // set up); a later generation is a later video.
+    const generation = new Map();
+    let gen = 0, prev = null;
+    for (const c of list.filter((x) => x.playable).sort((x, y) => (y.usedAt || 0) - (x.usedAt || 0))) {
+      if (prev !== null && prev - (c.usedAt || 0) > GENERATION_GAP_MS) gen++;
+      generation.set(c, gen);
+      prev = c.usedAt || 0;
+    }
     return list.slice().sort((a, b) => {
       if (a.playable !== b.playable) return a.playable ? -1 : 1;
+      const fa = isFresh(a), fb = isFresh(b);
+      if (fa !== fb) return fa ? -1 : 1;
+      // kind first (a master beats its own variants), then the later generation (of two masters the
+      // page loaded, the later one is the video on screen whatever its resolution), then the finer score
+      const ka = SCORE[a.kind] || 0, kb = SCORE[b.kind] || 0;
+      if (ka !== kb) return kb - ka;
+      const ga = generation.get(a) || 0, gb = generation.get(b) || 0;
+      if (ga !== gb) return ga - gb;
       if ((b.score || 0) !== (a.score || 0)) return (b.score || 0) - (a.score || 0);
-      return (b.seenAt || 0) - (a.seenAt || 0);
+      return (b.usedAt || 0) - (a.usedAt || 0);
     });
   }
 
@@ -286,7 +323,7 @@
   return {
     KIND, SCORE, PLAYABLE,
     looksLikeMedia, classify, parseM3U8, kindShortKey, dedupeKey, rank, shortName, formatResolution, safeUrl,
-    qualityOptions, heightLabel, hostOf,
+    qualityOptions, heightLabel, hostOf, FRESH_WINDOW_MS,
     isTextManifest(url, contentType) {
       const u = safeUrl(url);
       if (!u) return false;

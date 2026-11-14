@@ -49,14 +49,38 @@ test('element sources', () => {
   assert.equal(w.playable, false);
 });
 
-test('ranking prefers playable and higher score, then recency', () => {
+test('ranking: playable, then kind, then most recently used', () => {
   const list = [
-    { url: 'a', kind: S.KIND.SEGMENT, playable: false, score: 0, seenAt: 5 },
-    { url: 'b', kind: S.KIND.MP4, playable: true, score: 70, seenAt: 1 },
-    { url: 'c', kind: S.KIND.HLS_MASTER, playable: true, score: 100, seenAt: 0 },
-    { url: 'd', kind: S.KIND.MP4, playable: true, score: 70, seenAt: 9 },
+    { url: 'a', kind: S.KIND.SEGMENT, playable: false, score: 0, usedAt: 5 },
+    { url: 'b', kind: S.KIND.MP4, playable: true, score: 70, usedAt: 1 },
+    { url: 'c', kind: S.KIND.HLS_MASTER, playable: true, score: 100, usedAt: 0 },
+    { url: 'd', kind: S.KIND.MP4, playable: true, score: 70, usedAt: 9 },
   ];
   assert.deepEqual(S.rank(list).map((x) => x.url), ['c', 'd', 'b', 'a']);
+});
+
+test('ranking: the stream of the video now on the page beats a better-scored one from an earlier video', () => {
+  const T = 1_000_000, W = S.FRESH_WINDOW_MS;
+  const oldMaster = { url: 'old-master', kind: S.KIND.HLS_MASTER, playable: true, score: 104.5, usedAt: T };
+  const newUnknown = { url: 'new-playlist', kind: S.KIND.HLS, playable: true, score: 90, usedAt: T + W + 60000 };
+  assert.deepEqual(S.rank([oldMaster, newUnknown]).map((x) => x.url), ['new-playlist', 'old-master']);
+  // equal scores and equal timestamps must not fall back to insertion order of the old one
+  const newMaster = { url: 'new-master', kind: S.KIND.HLS_MASTER, playable: true, score: 104.5, usedAt: T + W + 60000 };
+  assert.equal(S.rank([oldMaster, newMaster])[0].url, 'new-master');
+  // two masters loaded close together: the later one wins even with a lower resolution bonus
+  const quickNext = { url: 'quick-next', kind: S.KIND.HLS_MASTER, playable: true, score: 103, usedAt: T + 5000 };
+  assert.equal(S.rank([oldMaster, quickNext])[0].url, 'quick-next');
+  // two masters set up at the same moment (main + preview): the better one wins, not the later by milliseconds
+  const twin = { url: 'twin', kind: S.KIND.HLS_MASTER, playable: true, score: 102, usedAt: T + 120 };
+  assert.equal(S.rank([twin, oldMaster])[0].url, 'old-master');
+  // within one video (fetched close together) the kind still decides: master over its variant
+  const variant = { url: 'variant', kind: S.KIND.HLS_MEDIA, playable: true, score: 80, usedAt: T + 3000 };
+  assert.equal(S.rank([variant, oldMaster])[0].url, 'old-master');
+  // a recently fetched file of another kind (a preview clip) does not make the playlist stale
+  const clip = { url: 'clip', kind: S.KIND.MP4, playable: true, score: 70, usedAt: T + 10 * W };
+  assert.equal(S.rank([clip, oldMaster])[0].url, 'old-master');
+  // but once a newer playlist exists, the stale one drops below everything current
+  assert.deepEqual(S.rank([oldMaster, clip, newUnknown]).map((x) => x.url), ['new-playlist', 'clip', 'old-master']);
 });
 
 test('looksLikeMedia pre-filter and helpers', () => {

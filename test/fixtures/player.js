@@ -57,5 +57,7 @@
       root.appendChild(v);
     }, 400);
   }, 800);
+  // the page moves on to another video in the same document (next episode)
+  window.__nextEpisode = () => fetch('/hls2/hls.m3u8').then((r) => r.text());
   window.__ready = true;
 })();

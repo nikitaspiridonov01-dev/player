@@ -59,6 +59,7 @@ const consoleErrors = [];
 page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
 page.on('pageerror', (e) => consoleErrors.push('pageerror: ' + e.message));
 await page.goto(origin + '/index.html');
+const loadedAt = Date.now();
 await page.waitForFunction(() => window.__ready === true && window.__mseReady === true);
 
 const host = page.locator('airplay-any-host');
@@ -218,17 +219,19 @@ await step('switching to another stream inside the session plays it; transport c
   assert.ok(box.y + box.height <= vbox.y + vbox.height + 1 && box.y >= vbox.y, 'remote sits on the lower edge of the player');
 });
 
-await step('Stop hands playback back to the page player at the same position, still playing', async () => {
+await step('Stop ends the session: the page player is at the same position and stays paused', async () => {
   const pos = await remoteVideo((v) => v.currentTime);
   await remote.locator('[data-act="stop"]').click();
   await waitFor(async () => (await remoteState()) === 'hidden', { label: 'remote hidden' });
-  await waitFor(async () => !(await video('mse').paused()), { label: 'page player resumed' });
+  await sleep(700);
+  assert.equal(await video('mse').paused(), true, 'nothing starts playing on its own after Stop');
   const t = await video('mse').time();
-  assert.ok(Math.abs(t - pos) < 3, `page player continues near ${pos.toFixed(1)}s (is at ${t.toFixed(1)}s)`);
+  assert.ok(Math.abs(t - pos) < 3, `page player moved near ${pos.toFixed(1)}s (is at ${t.toFixed(1)}s)`);
   assert.equal(await remoteVideo((v) => v.getAttribute('src')), null, 'remote released its stream');
 });
 
-await step('on connect the remote starts from the page player position; AirPlay switched off from the system returns to the page', async () => {
+await step('connect starts from the page position; a blink of the route does not end the session; a lasting loss does', async () => {
+  await inPage(() => document.getElementById('mse').play().catch(() => {}));
   await openPanelFor('mse');
   await openStreams();
   await panel.locator(`.apa-row[data-apa-url="${U('/media/movie.mp4')}"] [data-apa-action="play-stream"]`).click();
@@ -239,13 +242,24 @@ await step('on connect the remote starts from the page player position; AirPlay 
   await waitFor(async () => (await remoteStatus()) === 'remotePlaying', { label: 'playing', timeout: 10000 });
   const start = await remoteVideo((v) => v.currentTime);
   assert.ok(start >= before - 1 && start < before + 6, `remote starts near ${before.toFixed(1)}s (is at ${start.toFixed(1)}s)`);
+
   await sim({ target: 'proxy', wireless: false });
-  await waitFor(async () => (await remoteState()) === 'hidden', { label: 'session ends after the grace period', timeout: 6000 });
-  await waitFor(async () => !(await video('mse').paused()), { label: 'page player resumed' });
+  await waitFor(async () => (await remoteStatus()) === 'remoteLost', { label: 'loss is shown' });
+  await sleep(2500);
+  await sim({ target: 'proxy', wireless: true });
+  await waitFor(async () => (await remoteStatus()) === 'remotePlaying', { label: 'session survives the blink' });
+  assert.deepEqual(await remoteVideo((v) => [v.paused, v.muted, v.getAttribute('src')]), [false, false, U('/media/movie.mp4')], 'stream untouched during the blink');
+
+  await sim({ target: 'proxy', wireless: false });
+  await sleep(3000);
+  assert.equal(await remoteState(), 'connected', 'still waiting inside the grace period');
+  await waitFor(async () => (await remoteState()) === 'hidden', { label: 'session ends after a lasting loss', timeout: 9000 });
+  assert.equal(await video('mse').paused(), true, 'page player is not started automatically');
 });
 
 await step('fixed quality: the top variant is used, with automatic fallback to the adaptive playlist; dismissing an armed remote changes nothing', async () => {
   await setSettings({ fixedQuality: true });
+  await inPage(() => document.getElementById('mse').play().catch(() => {}));
   await openPanelFor('mse');
   await waitFor(async () => (await panel.locator('.apa-chip.sel').getAttribute('data-apa-quality')) === '1080', { label: '1080p preselected' });
   await inPage(() => { window.__srcLog = []; });
@@ -326,6 +340,36 @@ await step('popup: lays out at a fixed width whatever the viewport, lists videos
   await popup.locator('#s-showBadges + i').click();
   await waitFor(() => badgeFor('mse'), { label: 'badges back' });
   await popup.close();
+});
+
+await step('next episode in the same page: the new stream is chosen, also after a rescan; a running session offers to switch', async () => {
+  const best = async () => { const r = await frameState(); return r.videos.find((v) => v.isBlob && v.strategy === 'proxy').best.url; };
+  assert.equal(await best(), U('/hls/master.m3u8'));
+  await openPanelFor('mse');
+  await panel.locator('.apa-primary').click();
+  await sim({ target: 'proxy', wireless: true });
+  await waitFor(async () => (await remoteState()) === 'connected', { label: 'session on the first video' });
+
+  // a real next episode comes minutes later; here it is enough to be past the freshness window of the first one
+  await sleep(Math.max(0, 23000 - (Date.now() - loadedAt)));
+  await inPage(() => window.__nextEpisode());
+  await waitFor(async () => (await best()) === U('/hls2/hls.m3u8'), { label: 'new stream becomes the best one' });
+  await sw.evaluate((tabId) => chrome.tabs.sendMessage(tabId, { type: 'rescan' }, { frameId: 0 }), tabId); // re-reads Resource Timing
+  await sleep(500);
+  assert.equal(await best(), U('/hls2/hls.m3u8'), 'still the new stream after a rescan');
+
+  await openPanelFor('mse');
+  await panel.locator('[data-apa-action="switch"]').click();
+  await waitFor(() => remoteVideo((v) => v.getAttribute('src')).then((x) => x === U('/hls2/hls.m3u8')), { label: 'session switched to the new stream' });
+  assert.equal(await remoteState(), 'connected');
+  await remote.locator('[data-act="stop"]').click();
+  await waitFor(async () => (await remoteState()) === 'hidden', { label: 'stopped' });
+
+  await openPanelFor('mse');
+  await panel.locator('.apa-primary').click();
+  await waitFor(async () => (await remoteState()) === 'arming', { label: 'arming again' });
+  assert.equal(await remoteVideo((v) => v.getAttribute('src')), U('/hls2/hls.m3u8'), 'a new session uses the new stream, not the previous one');
+  await remote.locator('[data-act="dismiss"]').click();
 });
 
 await step('no uncaught errors from the extension on the page', async () => {

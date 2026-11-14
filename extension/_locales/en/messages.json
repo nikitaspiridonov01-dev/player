@@ -168,7 +168,7 @@
     "message": "Collapse"
   },
   "panelActiveHint": {
-    "message": "The page player stays paused while AirPlay is on. Stop AirPlay and it continues from the same position."
+    "message": "The page player stays paused while AirPlay is on. After you stop, it is at the same position."
   },
   "popupNoVideos": {
     "message": "No videos found on this page."
@@ -238,5 +238,17 @@
   },
   "popupRescan": {
     "message": "Rescan"
+  },
+  "remoteLost": {
+    "message": "Lost the TV connection…"
+  },
+  "remoteEnded": {
+    "message": "AirPlay ended"
+  },
+  "actionSwitch": {
+    "message": "Play the video now on the page"
+  },
+  "actionCopyLog": {
+    "message": "Copy log"
   }
 }

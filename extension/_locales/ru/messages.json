@@ -168,7 +168,7 @@
     "message": "Свернуть"
   },
   "panelActiveHint": {
-    "message": "Пока идёт AirPlay, плеер сайта стоит на паузе. Остановите AirPlay, и он продолжит с того же места."
+    "message": "Пока идёт AirPlay, плеер сайта стоит на паузе. После остановки он окажется на той же секунде."
   },
   "popupNoVideos": {
     "message": "На этой странице видео не найдено."
@@ -238,5 +238,17 @@
   },
   "popupRescan": {
     "message": "Обновить"
+  },
+  "remoteLost": {
+    "message": "Связь с ТВ пропала…"
+  },
+  "remoteEnded": {
+    "message": "AirPlay завершён"
+  },
+  "actionSwitch": {
+    "message": "Транслировать видео, которое сейчас на странице"
+  },
+  "actionCopyLog": {
+    "message": "Скопировать журнал"
   }
 }

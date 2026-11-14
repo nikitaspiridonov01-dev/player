@@ -18,8 +18,9 @@
  * One playback at a time:
  *   arming     the remote holds the stream, paused; the page player is untouched; picker is open
  *   connected  AirPlay is active: the remote drives it, the page player is paused and kept paused
- *   (AirPlay ends or Stop is pressed)  → the page player continues from the same position
- * The remote never plays through the phone/Mac speakers on its own.
+ *   (AirPlay ends or Stop is pressed)  → the page player is moved to the same position and stays paused
+ * The remote never plays through the phone/Mac speakers on its own, and it never restarts or ends a
+ * session on its own judgement: a stalled stream gets a notice and a restart button, nothing more.
  */
 (() => {
   'use strict';
@@ -39,11 +40,8 @@
   const MIN_BADGE_W = 120;
   const MIN_BADGE_H = 70;
   const ARM_TIMEOUT_MS = 120000;     // picker opened but no device chosen → put the remote away
-  const DROP_GRACE_MS = 1500;        // the route may blink; wait before treating AirPlay as ended
+  const DROP_GRACE_MS = 6000;        // the route flag may blink; only a lasting loss ends the session
   const STALL_NOTICE_MS = 6000;      // show "buffering" + restart button
-  const STALL_RECOVER_MS = 20000;    // reload the stream at the same position
-  const RECOVERY_WINDOW_MS = 180000;
-  const MAX_RECOVERIES = 3;
 
   /** @type {Map<HTMLVideoElement, any>} */
   const entries = new Map();
@@ -77,8 +75,9 @@
     remoteTapPlay: 'Tap ▶ to start on TV', remoteBuffering: 'Buffering…', remoteRecovering: 'Reconnecting the stream…',
     remoteFailed: 'The stream is not responding', remoteNative: 'System player',
     remoteDevices: 'AirPlay devices', remoteRestart: 'Restart stream', remoteStop: 'Stop', remoteStopLong: 'Stop AirPlay',
-    remoteDismiss: 'Close', remoteCollapse: 'Collapse',
-    panelActiveHint: 'The page player stays paused while AirPlay is on. Stop AirPlay and it continues from the same position.',
+    remoteDismiss: 'Close', remoteCollapse: 'Collapse', remoteLost: 'Lost the TV connection…', remoteEnded: 'AirPlay ended',
+    actionSwitch: 'Play the video now on the page', actionCopyLog: 'Copy log',
+    panelActiveHint: 'The page player stays paused while AirPlay is on. After you stop, it is at the same position.',
   };
   function t(key, sub) {
     let s = '';
@@ -113,7 +112,42 @@
     // Diagnostic signal for page-level tooling/tests (the page already knows its own stream URLs).
     try { document.dispatchEvent(new CustomEvent('airplay-any:' + name, { detail })); } catch (e) {}
   }
+  // ---- diagnostics: a short in-memory journal of what happened to the session (copied on request) ----
+  const journal = [];
+  function log(event, detail) {
+    journal.push([Date.now(), event, detail == null ? '' : String(detail)]);
+    if (journal.length > 400) journal.shift();
+  }
+  function snap(v) {
+    let buffered = '';
+    try { const b = v.buffered; if (b && b.length) buffered = ' buf=' + b.end(b.length - 1).toFixed(0); } catch (e) {}
+    return 't=' + (isFinite(v.currentTime) ? v.currentTime.toFixed(1) : '?') + '/' + (isFinite(v.duration) ? v.duration.toFixed(0) : '?') +
+      ' rs=' + v.readyState + ' ns=' + v.networkState + buffered + (v.paused ? ' paused' : '') + (isWireless(v) ? ' wireless' : '');
+  }
+  // Host and file name only: enough to tell streams apart without publishing a signed URL.
+  function brief(url) {
+    const u = S.safeUrl(url || '');
+    if (!u) return String(url || '').slice(0, 40);
+    return u.host + '/…/' + (u.pathname.split('/').pop() || '').slice(-40);
+  }
+  function journalText() {
+    let version = '';
+    try { version = B.runtime.getManifest().version; } catch (e) {}
+    const pad = (n, w) => String(n).padStart(w || 2, '0');
+    const lines = journal.map(([at, event, detail]) => {
+      const d = new Date(at);
+      return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds()) + '.' + pad(d.getMilliseconds(), 3) + ' ' + event + (detail ? ' ' + detail : '');
+    });
+    return ['AirPlay Any Video ' + version + (IS_TOP ? ' top' : ' frame') + ' ' + location.host, UA,
+      'settings ' + JSON.stringify(settings), 'streams ' + rankedStreams().slice(0, 8).map((c) => c.kind + ' ' + brief(c.url)).join(' | '), ''].concat(lines).join('\n');
+  }
+  document.addEventListener('visibilitychange', () => {
+    log('page', document.visibilityState);
+    if (px && px.lostAt && document.visibilityState === 'visible') px.lostAt = Date.now(); // judge a lost route only on time spent visible
+  });
+
   function showPicker(video) {
+    log('picker', brief(video.src || video.currentSrc));
     debugEvent('picker', { src: video.src || video.currentSrc || '', hasApi: hasPicker() }); // .src first: currentSrc lags behind a fresh load
     if (sim) return true;
     if (!NATIVE_PICKER) { toast(t('statusNoApi')); return false; }
@@ -144,19 +178,50 @@
   let hookAlive = false;
   const isHlsKind = (k) => k === S.KIND.HLS || k === S.KIND.HLS_MASTER || k === S.KIND.HLS_MEDIA;
 
-  function considerUrl(url, info, source) {
+  const variantOwner = new Map(); // dedupeKey(variant URL) → dedupeKey(master URL)
+  const dirOf = (url) => url.slice(0, url.lastIndexOf('/') + 1);
+  /** A variant playlist being fetched means its master is still the stream in use. */
+  function touchOwner(key, cand) {
+    if (cand.detail && cand.detail.isMaster) {
+      for (const v of cand.detail.variants) {
+        if (!v.url) continue;
+        const vk = S.dedupeKey(v.url);
+        variantOwner.set(vk, key);
+        const known = streams.get(vk);
+        if (known && known.usedAt > cand.usedAt) cand.usedAt = known.usedAt;
+      }
+      return;
+    }
+    if (!isHlsKind(cand.kind)) return;
+    let owner = streams.get(variantOwner.get(key));
+    if (!owner && cand.kind !== S.KIND.HLS_MASTER) {
+      // a master we have not read yet: playlists below its directory are taken for its variants
+      for (const m of streams.values()) {
+        if (m !== cand && !m.detail && m.kind === S.KIND.HLS_MASTER && cand.url.startsWith(dirOf(m.url))) { owner = m; break; }
+      }
+    }
+    if (owner && cand.usedAt > owner.usedAt) owner.usedAt = cand.usedAt;
+  }
+
+  /**
+   * @param {number} [at] when the page fetched the URL (ms epoch). Omitted: now. 0: this sighting is not
+   *   a fetch by the page (a probe, our own player) and must not make the stream look recently used.
+   */
+  function considerUrl(url, info, source, at) {
     info = info || {};
     if (!info.isElementSource && !S.looksLikeMedia(url, info.contentType)) return null;
     const cand = S.classify(url, info);
     if (cand.kind === S.KIND.BLOB || (cand.kind === S.KIND.UNKNOWN && !info.isElementSource)) return null;
     const key = S.dedupeKey(cand.url);
     const now = Date.now();
+    const when = at == null ? now : at;
     let cur = streams.get(key);
     if (!cur) {
-      cur = Object.assign(cand, { seenAt: now, firstSeen: now, sources: new Set([source]) });
+      cur = Object.assign(cand, { usedAt: when, firstSeen: now, sources: new Set([source]) });
       streams.set(key, cur);
+      if (cur.playable && !cur.isElementSource) log('stream', cur.kind + ' ' + brief(cur.url) + ' via ' + source);
     } else {
-      cur.seenAt = now;
+      if (when > cur.usedAt) cur.usedAt = when;
       cur.sources.add(source);
       const better = (cand.detail && !cur.detail) || (!cur.detail && cand.score > cur.score) || (cand.isElementSource && !cur.isElementSource);
       if (better) {
@@ -166,6 +231,7 @@
         if (cand.isElementSource) cur.isElementSource = true;
       }
     }
+    touchOwner(key, cur);
     onStreamsChanged();
     return cur;
   }
@@ -176,26 +242,35 @@
    * while the page player streams it can upset token-/session-bound CDNs.
    */
   function requestProbes() {
-    const list = rankedStreams().filter((c) => c.playable && !c.detail && isHlsKind(c.kind) && !probed.has(S.dedupeKey(c.url))).slice(0, 3);
+    const list = rankedStreams().filter((c) => c.playable && !c.detail && isHlsKind(c.kind) && !probed.has(S.dedupeKey(c.url)))
+      .sort((a, b) => (b.score || 0) - (a.score || 0)).slice(0, 3); // likely masters first
     for (const cand of list) {
       probed.add(S.dedupeKey(cand.url));
       try {
         const p = B.runtime.sendMessage({ type: 'probe', url: cand.url });
         if (!p || !p.then) continue;
         p.then((res) => {
-          if (res && res.ok && res.body) considerUrl(cand.url, { contentType: res.contentType || '', body: res.body }, 'probe');
+          if (res && res.ok && res.body) considerUrl(cand.url, { contentType: res.contentType || '', body: res.body }, 'probe', 0);
         }).catch(() => {});
       } catch (e) {}
     }
   }
 
+  // Resource Timing gives the real fetch time, so re-reading the list never makes an old stream look
+  // new. Loads started by media elements are ours or a direct page source: they only reveal the URL.
+  const ownLoads = new Set(); // URLs our own remote has loaded
+  function fromPerf(e) {
+    const byMedia = e.initiatorType === 'video' || e.initiatorType === 'audio' || e.initiatorType === 'track' || ownLoads.has(S.dedupeKey(e.name));
+    const origin = performance.timeOrigin || (Date.now() - performance.now());
+    considerUrl(e.name, {}, 'perf', byMedia ? 0 : Math.round(origin + (e.responseEnd || e.startTime || 0)));
+  }
   function drainPerf() {
-    try { for (const e of performance.getEntriesByType('resource')) considerUrl(e.name, {}, 'perf'); } catch (e) {}
+    try { for (const e of performance.getEntriesByType('resource')) fromPerf(e); } catch (e) {}
   }
   try { performance.setResourceTimingBufferSize(4000); } catch (e) {}
   drainPerf();
   try {
-    const po = new PerformanceObserver((list) => { for (const e of list.getEntries()) considerUrl(e.name, {}, 'perf'); });
+    const po = new PerformanceObserver((list) => { for (const e of list.getEntries()) fromPerf(e); });
     po.observe({ type: 'resource', buffered: true });
   } catch (e) {}
 
@@ -347,9 +422,9 @@
     });
     on('loadstart', () => { refreshElementSource(entry); scheduleReport(); });
     on('loadedmetadata', () => { refreshElementSource(entry); updateOverlay(); scheduleReport(); });
-    on('emptied', () => { refreshElementSource(entry); scheduleReport(); });
-    on('play', () => { updateOverlay(); scheduleReport(); });
-    on('pause', () => scheduleReport());
+    on('emptied', () => { log('page-player#' + entry.id, 'source changed'); refreshElementSource(entry); scheduleReport(); });
+    on('play', () => { log('page-player#' + entry.id, 'play ' + snap(el)); updateOverlay(); scheduleReport(); });
+    on('pause', () => { log('page-player#' + entry.id, 'pause ' + snap(el)); scheduleReport(); });
     on('resize', () => updateOverlay());
     refreshElementSource(entry);
     observeVisibility(entry);
@@ -830,6 +905,16 @@
         h('div', { class: 'apa-note' }, t('panelActiveHint'))));
       root.append(h('div', { class: 'apa-stack' }, devicesButton(px.video),
         h('button', { class: 'apa-primary danger', type: 'button', 'data-apa-action': 'stop', onclick: tap(() => stopProxy({ resume: true })) }, t('remoteStopLong'))));
+      if (pl.strategy === 'proxy') {
+        // The page moved on (next episode) while the receiver still plays the earlier stream.
+        const current = new Set([pl.cand.url].concat(S.qualityOptions(pl.cand).map((o) => o.url)));
+        if (!current.has(px.url)) {
+          const next = h('button', { class: 'apa-primary', type: 'button', 'data-apa-action': 'switch', html: ICON.airplay,
+            onclick: tap(() => { const c = chooseStream(pl.cand); startProxy(c.url, entry, c); }) });
+          next.append(h('span', null, t('actionSwitch')));
+          root.append(h('div', { class: 'apa-note' }), next);
+        }
+      }
     } else if (entry.wireless) {
       root.append(devicesButton(entry.el));
     } else {
@@ -892,6 +977,7 @@
       foot.append(h('button', { class: 'apa-link', type: 'button', 'data-apa-action': 'native', onclick: tap(() => nativePlayer(entry)) }, t('actionFullscreen')));
     }
     foot.append(
+      h('button', { class: 'apa-link', type: 'button', 'data-apa-action': 'log', onclick: tap(() => copyText(journalText())) }, t('actionCopyLog')),
       h('button', { class: 'apa-link', type: 'button', 'data-apa-action': 'rescan', onclick: tap(() => { rescan(); toast('…'); }) }, t('actionRescan')),
       h('button', { class: 'apa-link', type: 'button', 'data-apa-action': 'hide', onclick: tap(() => { hiddenHere = true; closePanel(); updateOverlay(); scheduleReport(); }) }, t('actionHide')));
     root.append(foot);
@@ -939,9 +1025,9 @@
     const p = px = {
       wrap, video, els: { dot, statusText, sub, restart, collapse, stop, dismiss, devicesTop, toggle, cur, dur, range, live, spacer, back, fwd },
       state: 'idle', original: null, url: null, label: '', fallbackUrl: null, fallbackLabel: '',
-      pendingSeek: null, needsTap: false, buffering: false, recovering: false, failed: false, waiting: false,
-      recoveries: [], recoverTimer: 0, armTimer: 0, dropTimer: 0, watchdog: 0, lastT: 0, lastAdvanceAt: 0, sawAdvance: false,
-      guard: null, guardCount: 0, mutedOriginal: false, mutedForDrop: false, scrubbing: false, collapsed: false, toggleIcon: 'play',
+      pendingSeek: null, needsTap: false, buffering: false, recovering: false, failed: false,
+      armTimer: 0, watchdog: 0, ticks: 0, lastT: 0, lastAdvanceAt: 0, lostAt: 0, lastWireless: false,
+      guard: null, guardCount: 0, mutedOriginal: false, scrubbing: false, collapsed: false, toggleIcon: 'play',
     };
     wrap.addEventListener('click', (e) => {
       const target = e.target && e.target.closest ? e.target.closest('[data-act]') : null;
@@ -951,7 +1037,7 @@
         case 'stop': case 'dismiss': stopProxy({ resume: true }); break;
         case 'collapse': p.collapsed = !p.collapsed; renderRemote(); updateOverlay(); break;
         case 'devices': showPicker(video); break;
-        case 'restart': recover('manual'); break;
+        case 'restart': restartStream(); break;
         case 'toggle': if (video.paused) tryPlay(); else { try { video.pause(); } catch (err) {} } break;
         case 'back': seekBy(-10); break;
         case 'fwd': seekBy(10); break;
@@ -975,11 +1061,24 @@
       p.pendingSeek = null;
       renderRemote();
     });
-    video.addEventListener('error', () => { if (p.state !== 'idle' && video.error) scheduleRecover('error'); });
-    video.addEventListener('waiting', () => { p.waiting = true; });
-    video.addEventListener('stalled', () => { p.waiting = true; });
-    video.addEventListener('playing', () => { p.waiting = false; p.needsTap = false; p.recovering = false; p.failed = false; renderRemote(); });
+    video.addEventListener('error', () => {
+      if (p.state === 'idle' || !video.error) return;
+      log('remote', 'error code=' + video.error.code + ' ' + (video.error.message || '') + ' ' + snap(video));
+      if (p.state === 'arming' && p.fallbackUrl && p.fallbackUrl !== p.url) {
+        // The fixed variant did not open: use the adaptive playlist before any receiver is involved.
+        const url = p.fallbackUrl;
+        p.label = p.fallbackLabel || p.label; p.fallbackUrl = null;
+        loadInto(url);
+      } else {
+        p.failed = true; p.recovering = false; // the session is left alone: the user decides (restart button)
+      }
+      renderRemote();
+    });
+    video.addEventListener('playing', () => { p.needsTap = false; p.recovering = false; p.failed = false; renderRemote(); });
     for (const ev of ['play', 'pause', 'durationchange', 'timeupdate', 'seeked', 'ended']) video.addEventListener(ev, () => renderRemote());
+    for (const ev of ['loadstart', 'loadedmetadata', 'waiting', 'stalled', 'playing', 'play', 'pause', 'seeking', 'ended', 'emptied', 'ratechange']) {
+      video.addEventListener(ev, () => { if (p.state !== 'idle') log('remote', ev + ' ' + snap(video)); });
+    }
     const onFsEnd = () => {
       if (p.state !== 'native') return;
       const fs = document.fullscreenElement || document.webkitFullscreenElement;
@@ -995,6 +1094,7 @@
     const p = px;
     if (!p || p.state === 'idle') return { key: 'remoteArming', tone: '' };
     if (p.failed) return { key: 'remoteFailed', tone: 'err' };
+    if (p.lostAt) return { key: 'remoteLost', tone: 'warn' };
     if (p.recovering) return { key: 'remoteRecovering', tone: 'warn' };
     if (p.state === 'arming') return { key: 'remoteArming', tone: '' };
     if (p.state === 'native') return { key: 'remoteNative', tone: '' };
@@ -1066,8 +1166,8 @@
   function loadInto(url) {
     const p = px;
     p.url = url;
-    p.waiting = false;
-    clearTimeout(p.recoverTimer); p.recoverTimer = 0; // a recovery queued for the previous source no longer applies
+    ownLoads.add(S.dedupeKey(url));
+    log('load', (p.label ? p.label + ' ' : '') + brief(url));
     try { p.video.src = url; p.video.load(); } catch (e) {}
   }
   function tryPlay() {
@@ -1077,6 +1177,7 @@
     if (pr && pr.then) {
       pr.then(() => { p.needsTap = false; renderRemote(); }, (err) => {
         // NotAllowedError: the browser wants a tap. AbortError (a reload interrupted it) is not a refusal.
+        log('remote', 'play() refused: ' + (err && err.name));
         if (err && err.name === 'NotAllowedError' && p.state === 'connected') { p.needsTap = true; renderRemote(); }
       });
     }
@@ -1140,7 +1241,7 @@
       // Switch quality/stream inside the running session.
       // The user picked something to watch, so a connected session plays it right away.
       const pos = v.currentTime;
-      Object.assign(p, { label: opts.label || '', fallbackUrl: opts.fallbackUrl || null, fallbackLabel: opts.fallbackLabel || '', recoveries: [], failed: false, recovering: false, buffering: false, needsTap: false });
+      Object.assign(p, { label: opts.label || '', fallbackUrl: opts.fallbackUrl || null, fallbackLabel: opts.fallbackLabel || '', failed: false, recovering: false, buffering: false, needsTap: false });
       if (isFinite(pos) && pos > 1) p.pendingSeek = pos;
       loadInto(url);
       if (p.state === 'connected') { p.lastAdvanceAt = Date.now(); tryPlay(); }
@@ -1150,8 +1251,9 @@
     if (p.state !== 'idle') stopProxy({ resume: false });
     Object.assign(p, {
       original, state: opts.native ? 'native' : 'arming', label: opts.label || '', fallbackUrl: opts.fallbackUrl || null, fallbackLabel: opts.fallbackLabel || '',
-      pendingSeek: null, needsTap: false, buffering: false, recovering: false, failed: false, recoveries: [], collapsed: false, sawAdvance: false,
+      pendingSeek: null, needsTap: false, buffering: false, recovering: false, failed: false, collapsed: false, lostAt: 0, lastWireless: false,
     });
+    log('session', (opts.native ? 'native ' : 'arming ') + (original ? 'page-player ' + snap(original) : 'no page player'));
     loadInto(url);
     if (opts.native) {
       const pos = original ? originalPosition(original) : null;
@@ -1173,22 +1275,26 @@
     return { strategy: 'proxy', url };
   }
 
+  /** Called on the element's event and polled while the page is visible (events can be missed). */
   function onProxyWirelessChange() {
     const p = px;
     if (!p || p.state === 'idle') return;
-    const v = p.video;
-    if (isWireless(v)) {
-      clearTimeout(p.dropTimer); p.dropTimer = 0;
-      if (p.mutedForDrop) { v.muted = false; p.mutedForDrop = false; }
+    const v = p.video, w = isWireless(v);
+    if (w !== p.lastWireless) { p.lastWireless = w; log('route', (w ? 'wireless ' : 'local ') + snap(v)); }
+    if (w) {
+      if (p.lostAt) { p.lostAt = 0; renderRemote(); }
       if (p.state !== 'connected') connect();
-    } else if (p.state === 'connected' && !p.dropTimer) {
-      // AirPlay was switched off from the system UI — or the route blinked while a stream reloads.
-      // Nothing may be heard from this device meanwhile; after a short grace the page player takes over.
-      if (!v.muted) { v.muted = true; p.mutedForDrop = true; }
-      p.dropTimer = setTimeout(() => {
-        p.dropTimer = 0;
-        if (px === p && p.state === 'connected' && !isWireless(v)) stopProxy({ resume: true });
-      }, p.recovering ? DROP_GRACE_MS * 3 : DROP_GRACE_MS);
+    } else if (p.state === 'connected') {
+      // AirPlay switched off from the system UI, or only a blink of the flag? Nothing is touched until
+      // the loss has lasted: ending a live session by mistake is worse than a few seconds of waiting.
+      const now = Date.now();
+      if (!p.lostAt) { p.lostAt = now; renderRemote(); }
+      else if (now - p.lostAt >= DROP_GRACE_MS) {
+        log('session', 'ended: route lost for ' + (now - p.lostAt) + ' ms');
+        stopProxy({ resume: true });
+        toast(t('remoteEnded'));
+        return;
+      }
     }
     updateOverlay();
   }
@@ -1197,71 +1303,52 @@
     p.state = 'connected';
     clearTimeout(p.armTimer);
     const o = p.original;
+    let pos = null;
     if (from === 'arming' && o && o.isConnected) {
-      const pos = originalPosition(o);
+      pos = originalPosition(o);
       if (pos != null) seekProxyTo(pos);
     }
+    log('session', 'connected' + (pos != null ? ' start at ' + pos.toFixed(1) : '') + ' ' + snap(v));
     holdOriginal();
-    p.lastT = v.currentTime; p.lastAdvanceAt = Date.now(); p.sawAdvance = false; p.buffering = false;
+    p.lastT = v.currentTime; p.lastAdvanceAt = Date.now(); p.buffering = false; p.lostAt = 0; p.ticks = 0;
     tryPlay();
     clearInterval(p.watchdog);
     p.watchdog = setInterval(watch, 3000);
     renderRemote();
     scheduleReport();
   }
+  /** Observes only: shows "buffering" when playback stops advancing. It never reloads or ends anything. */
   function watch() {
     const p = px;
     if (!p || p.state !== 'connected') return;
     const v = p.video, now = Date.now(), tNow = v.currentTime;
-    if (v.paused || v.ended || v.seeking || p.recoverTimer) {
+    if (++p.ticks % 10 === 0) log('sample', snap(v));
+    if (v.paused || v.ended || v.seeking || tNow !== p.lastT) {
       p.lastT = tNow; p.lastAdvanceAt = now;
-      if (p.buffering) { p.buffering = false; renderRemote(); }
+      if (p.buffering || p.recovering) { p.buffering = false; p.recovering = false; log('remote', 'advancing again ' + snap(v)); renderRemote(); }
       return;
     }
-    if (tNow !== p.lastT) {
-      p.lastT = tNow; p.lastAdvanceAt = now; p.sawAdvance = true; p.waiting = false;
-      if (p.buffering || p.recovering) { p.buffering = false; p.recovering = false; renderRemote(); }
-      return;
-    }
-    const stuck = now - p.lastAdvanceAt;
-    if (stuck >= STALL_NOTICE_MS && !p.buffering) { p.buffering = true; renderRemote(); }
-    // Reload only on solid evidence of a stall: playback had been advancing in this session and the
-    // element itself reports it is starved. Otherwise the restart button is the user's call.
-    if (stuck >= STALL_RECOVER_MS && p.sawAdvance && (p.waiting || v.readyState < 3)) recover('stall');
+    if (now - p.lastAdvanceAt >= STALL_NOTICE_MS && !p.buffering) { p.buffering = true; log('remote', 'not advancing ' + snap(v)); renderRemote(); }
   }
-  function scheduleRecover(kind) {
-    const p = px;
-    if (p.recoverTimer) return;
-    p.recovering = true;
-    renderRemote();
-    p.recoverTimer = setTimeout(() => { p.recoverTimer = 0; recover(kind); }, 1200);
-  }
-  /** Reload the stream at the current position; fall back to the adaptive playlist when one is set. */
-  function recover(kind) {
+  /** The restart button: reload the stream at the current position (the adaptive playlist after an error). */
+  function restartStream() {
     const p = px;
     if (!p || p.state === 'idle') return;
-    const v = p.video, now = Date.now();
-    if (kind === 'manual') p.recoveries = [];
-    p.recoveries = p.recoveries.filter((at) => now - at < RECOVERY_WINDOW_MS);
-    if (p.recoveries.length >= MAX_RECOVERIES) { p.recovering = false; p.failed = true; renderRemote(); return; }
-    p.recoveries.push(now);
+    const v = p.video;
     let url = p.url;
-    if (p.fallbackUrl && p.fallbackUrl !== url && (kind === 'error' || p.recoveries.length >= 2)) {
-      url = p.fallbackUrl; p.label = p.fallbackLabel || p.label; p.fallbackUrl = null;
-    }
+    if (p.failed && p.fallbackUrl && p.fallbackUrl !== url) { url = p.fallbackUrl; p.label = p.fallbackLabel || p.label; p.fallbackUrl = null; }
     const pos = v.currentTime;
-    const wasPlaying = !v.paused && !v.ended;
-    p.recovering = true; p.failed = false; p.buffering = false;
-    p.lastAdvanceAt = now;
+    log('restart', 'by user ' + snap(v));
+    p.recovering = true; p.failed = false; p.buffering = false; p.lastAdvanceAt = Date.now();
     if (isFinite(pos) && pos > 1) p.pendingSeek = pos;
     loadInto(url);
-    if (p.state !== 'arming' && (wasPlaying || kind === 'manual')) tryPlay();
+    if (p.state !== 'arming') tryPlay();
     renderRemote();
   }
 
   /**
-   * End the session. With `resume`, the page player takes over from the remote's position and keeps
-   * the play state the remote had (playing stays playing, paused stays paused).
+   * End the session. With `resume`, the page player is moved to the position the receiver reached. It
+   * is left paused: starting to play something is always the user's own action.
    */
   function stopProxy(opts) {
     const p = px;
@@ -1269,20 +1356,20 @@
     const v = p.video, o = p.original;
     const handOver = !!(opts && opts.resume) && (p.state === 'connected' || p.state === 'native');
     const pos = v.currentTime;
-    const wasPlaying = !v.paused && !v.ended;
-    clearTimeout(p.armTimer); clearTimeout(p.recoverTimer); clearTimeout(p.dropTimer); clearInterval(p.watchdog);
-    p.armTimer = p.recoverTimer = p.dropTimer = p.watchdog = 0;
+    log('session', 'stop from ' + p.state + ' ' + snap(v));
+    clearTimeout(p.armTimer); clearInterval(p.watchdog);
+    p.armTimer = p.watchdog = 0;
+    p.lostAt = 0;
     releaseOriginal();
     p.state = 'idle';
     p.original = null;
+    p.url = null;
     try { v.pause(); } catch (e) {}
     try { v.removeAttribute('src'); v.load(); } catch (e) {}
     if (sim) sim.wireless.delete(v); // a real element stops being wireless once its source is gone
-    if (p.mutedForDrop) { v.muted = false; p.mutedForDrop = false; }
     if (handOver && o && o.isConnected) {
       try {
         if (isFinite(pos) && pos > 1 && isFinite(o.duration) && pos < o.duration && Math.abs(o.currentTime - pos) > 2) o.currentTime = pos;
-        if (wasPlaying) { const pr = o.play(); if (pr && pr.catch) pr.catch(() => {}); }
       } catch (e) {}
     }
     renderRemote();
@@ -1382,7 +1469,7 @@
     reportTimer = setTimeout(() => { reportTimer = 0; sendReport(); }, 400);
   }
   function pub(c) {
-    return { url: c.url, kind: c.kind, playable: !!c.playable, score: c.score || 0, seenAt: c.seenAt || 0,
+    return { url: c.url, kind: c.kind, playable: !!c.playable, score: c.score || 0, usedAt: c.usedAt || 0,
       resolution: S.formatResolution(c.detail), encrypted: !!c.encrypted, live: !!(c.detail && c.detail.isLive),
       guessed: !!c.guessed, isElementSource: !!c.isElementSource,
       qualities: S.qualityOptions(c).map((o) => ({ label: o.label, url: o.url })) };
