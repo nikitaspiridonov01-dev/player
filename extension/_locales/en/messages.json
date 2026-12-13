@@ -250,5 +250,32 @@
   },
   "actionCopyLog": {
     "message": "Copy log"
+  },
+  "remoteWhyCode": {
+    "message": "Player error $RES$",
+    "placeholders": {
+      "res": {
+        "content": "$1"
+      }
+    }
+  },
+  "remoteWhyNetwork": {
+    "message": "The stream server does not answer. Check the network or reload the page."
+  },
+  "remoteWhyHttp": {
+    "message": "The server answered $RES$: the link has expired or is closed to outside devices. Reload the page and start the video again.",
+    "placeholders": {
+      "res": {
+        "content": "$1"
+      }
+    }
+  },
+  "remoteWhyPlayable": {
+    "message": "The server serves the stream, but the device could not play it (error $RES$). Try another quality or another player on the site.",
+    "placeholders": {
+      "res": {
+        "content": "$1"
+      }
+    }
   }
 }

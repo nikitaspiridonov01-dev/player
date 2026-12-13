@@ -125,15 +125,16 @@ async function getTabState(tabId) {
 
 // ---------------------------------------------------------------- probe
 const probeCache = new Map();
-async function probe(url) {
+// `fresh` (diagnosing a failed stream): ask the server now, bypassing our cache and the HTTP cache.
+async function probe(url, fresh) {
   if (typeof url !== 'string' || !/^https?:/i.test(url)) return { ok: false, error: 'bad-url' };
   const cached = probeCache.get(url);
-  if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.res;
+  if (!fresh && cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.res;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 8000);
   let res;
   try {
-    const r = await fetch(url, { signal: ctrl.signal, credentials: 'omit', redirect: 'follow', cache: 'force-cache' });
+    const r = await fetch(url, { signal: ctrl.signal, credentials: 'omit', redirect: 'follow', cache: fresh ? 'no-store' : 'force-cache' });
     const contentType = r.headers.get('content-type') || '';
     let body = null;
     if (r.ok && S.isTextManifest(r.url || url, contentType)) {
@@ -165,7 +166,7 @@ B.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sendResponse({ ok: true });
       return;
     case 'probe':
-      probe(msg.url).then(sendResponse, (e) => sendResponse({ ok: false, error: String(e) }));
+      probe(msg.url, !!msg.fresh).then(sendResponse, (e) => sendResponse({ ok: false, error: String(e) }));
       return true;
     case 'getTabState':
       getTabState(msg.tabId).then(sendResponse, (e) => sendResponse({ tabId: msg.tabId, frames: [], error: String(e) }));

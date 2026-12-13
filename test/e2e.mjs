@@ -195,6 +195,8 @@ await step('a stream that cannot be played ends in a clear "not responding" stat
   await waitFor(async () => (await remoteStatus()) === 'remoteFailed', { label: 'failed status', timeout: 15000 });
   assert.equal(await remote.locator('[data-act="restart"]').isVisible(), true);
   assert.equal(await remoteState(), 'connected', 'the session is kept so the user can restart or pick another stream');
+  await waitFor(async () => /serves the stream.*error 4/.test(await remote.locator('.apa-r-sub').textContent()), { label: 'reason: server answers, device cannot play it' });
+  assert.equal(await remote.locator('.apa-r-live').isVisible(), false, 'an unknown duration is not labelled LIVE');
 });
 
 await step('switching to another stream inside the session plays it; transport controls work', async () => {

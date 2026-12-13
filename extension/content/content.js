@@ -77,6 +77,9 @@
     remoteDevices: 'AirPlay devices', remoteRestart: 'Restart stream', remoteStop: 'Stop', remoteStopLong: 'Stop AirPlay',
     remoteDismiss: 'Close', remoteCollapse: 'Collapse', remoteLost: 'Lost the TV connection…', remoteEnded: 'AirPlay ended',
     actionSwitch: 'Play the video now on the page', actionCopyLog: 'Copy log',
+    remoteWhyCode: 'Player error $1', remoteWhyNetwork: 'The stream server does not answer. Check the network or reload the page.',
+    remoteWhyHttp: 'The server answered $1: the link has expired or is closed to outside devices. Reload the page and start the video again.',
+    remoteWhyPlayable: 'The server serves the stream, but the device could not play it (error $1). Try another quality or another player on the site.',
     panelActiveHint: 'The page player stays paused while AirPlay is on. After you stop, it is at the same position.',
   };
   function t(key, sub) {
@@ -646,6 +649,9 @@
     .apa-r-spacer { flex: 1; }
     .apa-remote.collapsed .apa-r-ctl, .apa-remote[data-state="arming"] .apa-r-ctl, .apa-remote[data-state="native"] .apa-r-ctl { display: none; }
     .apa-remote.collapsed .apa-r-sub { display: none; }
+    .apa-remote[data-status="remoteFailed"] .apa-r-row { align-items: flex-start; }
+    .apa-remote[data-status="remoteFailed"] .apa-r-sub { white-space: normal; color: #ffb4ae; margin-top: 3px; }
+    .apa-remote[data-status="remoteFailed"] .apa-r-status span { white-space: normal; }
     .apa-remote.collapsed [data-act="collapse"] svg { transform: rotate(180deg); }
 
     .apa-toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); background: rgba(28,28,30,.96); color: #fff;
@@ -1027,7 +1033,7 @@
       state: 'idle', original: null, url: null, label: '', fallbackUrl: null, fallbackLabel: '',
       pendingSeek: null, needsTap: false, buffering: false, recovering: false, failed: false,
       armTimer: 0, watchdog: 0, ticks: 0, lastT: 0, lastAdvanceAt: 0, lostAt: 0, lastWireless: false,
-      guard: null, guardCount: 0, mutedOriginal: false, scrubbing: false, collapsed: false, toggleIcon: 'play',
+      guard: null, guardCount: 0, mutedOriginal: false, scrubbing: false, collapsed: false, toggleIcon: 'play', why: null, liveSeen: false,
     };
     wrap.addEventListener('click', (e) => {
       const target = e.target && e.target.closest ? e.target.closest('[data-act]') : null;
@@ -1071,6 +1077,7 @@
         loadInto(url);
       } else {
         p.failed = true; p.recovering = false; // the session is left alone: the user decides (restart button)
+        diagnose(video.error.code);
       }
       renderRemote();
     });
@@ -1112,14 +1119,14 @@
     p.wrap.style.display = shown ? '' : 'none';
     p.wrap.setAttribute('data-state', p.state);
     const st = remoteStatus();
-    const key = p.state + '|' + st.key + '|' + p.url + '|' + p.collapsed;
+    const key = p.state + '|' + st.key + '|' + p.url + '|' + p.collapsed + '|' + (p.why ? p.why.http : '');
     if (shown) {
       p.wrap.setAttribute('data-status', st.key);
       p.wrap.classList.toggle('collapsed', p.collapsed);
       e.dot.className = 'apa-dot ' + st.tone;
       const text = t(st.key);
       if (e.statusText.textContent !== text) e.statusText.textContent = text;
-      const subText = [p.label, S.hostOf(p.url)].filter(Boolean).join(' · ');
+      const subText = (p.failed && failureText()) || [p.label, S.hostOf(p.url)].filter(Boolean).join(' · ');
       if (e.sub.textContent !== subText) e.sub.textContent = subText;
       const connected = p.state === 'connected';
       e.stop.hidden = !connected;
@@ -1132,7 +1139,8 @@
       const d = v.duration;
       const seekable = isFinite(d) && d > 0;
       e.range.hidden = e.cur.hidden = e.dur.hidden = e.back.hidden = e.fwd.hidden = !seekable;
-      e.live.hidden = seekable || v.readyState < 1;
+      // An unknown duration alone is not "live": while a receiver takes over, Safari reports none at all.
+      e.live.hidden = seekable || !p.liveSeen;
       e.spacer.hidden = seekable;
       if (seekable && !p.scrubbing) {
         e.cur.textContent = fmtTime(v.currentTime);
@@ -1163,9 +1171,49 @@
     p.wrap.style.transform = 'translate(' + Math.round(x) + 'px,' + Math.round(y) + 'px)';
   }
 
+  /**
+   * After a playback error: what does the stream's server answer a client that, like an AirPlay
+   * receiver, has neither the page's cookies nor its Referer? One request for the playlist and, for a
+   * master, one for its first variant — enough to tell an expired or protected link from a stream the
+   * device cannot decode.
+   */
+  function diagnose(code) {
+    const p = px, url = p.url;
+    const why = p.why = { code, http: null };
+    const ask = (u) => Promise.resolve(B.runtime.sendMessage({ type: 'probe', url: u, fresh: true }));
+    const done = (http, note) => {
+      if (px !== p || p.why !== why) return;
+      why.http = http;
+      log('diagnose', 'error ' + code + ' → ' + (http ? 'HTTP ' + http : 'no answer') + (note ? ' ' + note : ''));
+      renderRemote();
+    };
+    let first;
+    try { first = ask(url); } catch (e) { return; }
+    first.then((res) => {
+      if (!res) return;
+      if (!res.ok) return done(res.status || 0, 'playlist');
+      const parsed = res.body ? S.parseM3U8(res.body, res.finalUrl || url) : null;
+      const variant = parsed && parsed.isMaster ? parsed.variants.find((v) => v.url) : null;
+      if (!variant) return done(res.status || 200, 'playlist');
+      return ask(variant.url).then((r2) => {
+        const media = r2 && r2.ok && r2.body ? S.parseM3U8(r2.body, variant.url) : null;
+        const note = 'variant' + (media ? (media.isLive ? ' no-endlist(live)' : ' vod') + (media.hasKey ? ' encrypted' : '') : '');
+        done(r2 && r2.ok ? 200 : ((r2 && r2.status) || 0), note);
+      });
+    }).catch(() => {});
+  }
+  function failureText() {
+    const why = px.why;
+    if (!why) return '';
+    if (why.http == null) return t('remoteWhyCode', why.code);
+    if (why.http >= 200 && why.http < 300) return t('remoteWhyPlayable', why.code);
+    return why.http ? t('remoteWhyHttp', why.http) : t('remoteWhyNetwork');
+  }
   function loadInto(url) {
     const p = px;
     p.url = url;
+    p.why = null;
+    p.liveSeen = false;
     ownLoads.add(S.dedupeKey(url));
     log('load', (p.label ? p.label + ' ' : '') + brief(url));
     try { p.video.src = url; p.video.load(); } catch (e) {}
@@ -1324,6 +1372,7 @@
     const v = p.video, now = Date.now(), tNow = v.currentTime;
     if (++p.ticks % 10 === 0) log('sample', snap(v));
     if (v.paused || v.ended || v.seeking || tNow !== p.lastT) {
+      if (!v.paused && tNow > p.lastT && v.duration === Infinity && !p.liveSeen) { p.liveSeen = true; renderRemote(); }
       p.lastT = tNow; p.lastAdvanceAt = now;
       if (p.buffering || p.recovering) { p.buffering = false; p.recovering = false; log('remote', 'advancing again ' + snap(v)); renderRemote(); }
       return;
