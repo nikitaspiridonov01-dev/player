@@ -421,8 +421,13 @@
     });
     on('webkitcurrentplaybacktargetiswirelesschanged', () => {
       entry.wireless = isWireless(el);
+      // On macOS Safari hands the AirPlay route to whichever video starts playing: worth seeing in the journal.
+      log('page-player#' + entry.id, 'route ' + (entry.wireless ? 'wireless ' : 'local ') + snap(el));
       refreshPanel(); scheduleReport(); updateOverlay();
     });
+    for (const ev of ['playing', 'waiting', 'seeking', 'ended', 'error']) {
+      on(ev, () => { if (px && px.state !== 'idle') log('page-player#' + entry.id, ev + ' ' + snap(el)); });
+    }
     on('loadstart', () => { refreshElementSource(entry); scheduleReport(); });
     on('loadedmetadata', () => { refreshElementSource(entry); updateOverlay(); scheduleReport(); });
     on('emptied', () => { log('page-player#' + entry.id, 'source changed'); refreshElementSource(entry); scheduleReport(); });
